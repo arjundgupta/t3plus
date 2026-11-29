@@ -221,11 +221,15 @@ function* newLines(file, entry, size, needles) {
     let carry = null; // a line cut by the chunk edge
     let pos = from;
     while (pos < size) {
-      const buf = Buffer.allocUnsafe(Math.min(CHUNK, size - pos));
-      const got = fs.readSync(fd, buf, 0, buf.length, pos);
+      // The cut line goes first and the chunk is read in after it: joined afterwards, the
+      // whole chunk was copied again for a line of a few KB.
+      const pre = carry ? carry.length : 0;
+      const buf = Buffer.allocUnsafe(pre + Math.min(CHUNK, size - pos));
+      if (carry) carry.copy(buf, 0);
+      const got = fs.readSync(fd, buf, pre, buf.length - pre, pos);
       if (got <= 0) break;
       pos += got;
-      const data = carry ? Buffer.concat([carry, buf.subarray(0, got)]) : buf.subarray(0, got);
+      const data = buf.subarray(0, pre + got);
       const end = data.lastIndexOf(10); // "\n": only whole lines
       if (end < 0) { carry = data; continue; }
       carry = end + 1 < data.length ? Buffer.from(data.subarray(end + 1)) : null;
@@ -293,7 +297,6 @@ function readClaude(file, entry, f, size) {
   };
   for (const lines of newLines(file, f, size, ['"usage"'])) {
     for (const line of lines) {
-      if (!line.includes('"usage"')) continue;
       const d = json(line);
       const m = d && d.type === "assistant" ? d.message : null;
       const u = m && m.usage;
@@ -523,12 +526,19 @@ function bots(ids) {
 }
 
 // ---------- Home: what only the database knows (projects, runs per day) ----------
-const localDay = (iso) => {
+// YYYY-MM-DD in the machine's time zone. `days` keeps each local date's text for one
+// read: thousands of runs fall on a few dozen days, and toLocaleDateString is the slow part.
+const localDay = (iso, days) => {
   const d = new Date(iso || "");
-  return Number.isFinite(d.getTime()) ? d.toLocaleDateString("en-CA") : null; // YYYY-MM-DD, machine time zone
+  if (!Number.isFinite(d.getTime())) return null;
+  const key = d.getFullYear() * 10000 + d.getMonth() * 100 + d.getDate();
+  let day = days.get(key);
+  if (day === undefined) days.set(key, (day = d.toLocaleDateString("en-CA")));
+  return day;
 };
 function homeDatabase(activityDays) {
   const conn = db();
+  const days = new Map();
   try {
     // Only each project's place in the list: the page counts activity per project,
     // never by its name or folder.
@@ -544,12 +554,12 @@ function homeDatabase(activityDays) {
     const cell = (day, pi) => { const k = day + "|" + pi; if (!cells.has(k)) cells.set(k, [0, 0]); return cells.get(k); };
     for (const r of conn.prepare("SELECT thread_id, project_id, created_at FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL").all()) {
       threadProject.set(r.thread_id, r.project_id);
-      const day = r.created_at && r.created_at >= since && index.has(r.project_id) ? localDay(r.created_at) : null;
+      const day = r.created_at && r.created_at >= since && index.has(r.project_id) ? localDay(r.created_at, days) : null;
       if (day) cell(day, index.get(r.project_id))[0] += 1;
     }
     for (const r of conn.prepare("SELECT thread_id, requested_at FROM orchestration_v2_projection_runs WHERE requested_at >= ?").all(since)) {
       const pid = threadProject.get(r.thread_id);
-      const day = localDay(r.requested_at);
+      const day = localDay(r.requested_at, days);
       if (index.has(pid) && day) cell(day, index.get(pid))[1] += 1;
     }
     const activity = {};

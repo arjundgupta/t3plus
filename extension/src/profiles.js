@@ -1793,8 +1793,10 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   let lastListed = [];
   /** The open profile's threads in T3's list order: { key, row }. Not drafts (T3 jumps over
    *  threads only), not other profiles' threads, not the copies a switch slides. null where
-   *  T3 has no thread list to jump over (Settings). */
-  function profileThreads() {
+   *  T3 has no thread list to jump over (Settings). Only the first `withRows` have their
+   *  row looked up (the hints number nine; the keys and the search go by key): the others
+   *  have row null. */
+  function profileThreads(withRows = Infinity) {
     const inner = sidebarInner();
     const items = inner ? [...inner.querySelectorAll(T3_SELECTORS.threadItem)] : [];
     if (!items.length) {
@@ -1818,7 +1820,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       const project = projectOf.has(parent) ? projectOf.get(parent) : parentProject(parent);
       projectOf.set(key, project);
       if (!inOpenProfile(project)) continue;
-      rows.push({ key, row: item.querySelector(T3_SELECTORS.sidebarRow) });
+      rows.push({ key, row: rows.length < withRows ? item.querySelector(T3_SELECTORS.sidebarRow) : null });
     }
     lastListed = rows.map((r) => r.key);
     return rows;
@@ -1851,17 +1853,17 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   function onThreadKey(event) {
     if (event.defaultPrevented || !splitsProjects()) return false;
     if (editor?.contains(event.target)) return false; // typing a profile's name
-    const command = commandFor(event, threadRules(), mac, shortcutContext(event.target));
+    const command = commandFor(event, threadRules(), mac, () => shortcutContext(event.target));
     if (!isThreadCommand(command)) return false;
     // T3 does nothing with these while its command palette or model picker is open (the
     // picker's own Cmd+digit picks a model): neither does t3+.
     if (doc.querySelector(`${T3_SELECTORS.commandPaletteOpen}, ${T3_SELECTORS.modelPickerOpen}`)) return false;
-    if (!profileThreads()) return false; // no thread list here (Settings): T3 has none either
+    if (!profileThreads(0)) return false; // no thread list here (Settings): T3 has none either
     event.preventDefault(); // T3 skips a key that is handled
     if (event.repeat) return true; // T3 does not repeat them either
     // A switch still sliding: landed first, so the keys are the new profile's.
     if (slide) landNow({ navigate: false });
-    const threads = profileThreads() ?? [];
+    const threads = profileThreads(0) ?? [];
     const target = threadTarget(command, threads.map((t) => t.key), currentThreadKey());
     // Past the profile's last thread: nowhere, never into another profile. Else opened as
     // a profile switch opens one: its row clicked, or by its address when the row is out
@@ -1890,7 +1892,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     }
     const context = shortcutContext(doc.activeElement);
     const want = new Map();
-    for (const [i, t] of (profileThreads() ?? []).slice(0, 9).entries()) {
+    for (const [i, t] of (profileThreads(9) ?? []).slice(0, 9).entries()) {
       const label = t.row && labelFor(`thread.jump.${i + 1}`, threadRules(), mac, context);
       if (label) want.set(t.row, label);
     }
@@ -2113,7 +2115,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       }
       hide(item, project !== null && profileOf(state, project) !== state.active);
     }
-    profileThreads(); // the open profile's threads as listed, for T3's search (its keys still jump over the list)
+    profileThreads(0); // the open profile's threads as listed, for T3's search (its keys still jump over the list)
     followRoute();
   }
 

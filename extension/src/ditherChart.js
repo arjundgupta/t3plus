@@ -18,14 +18,21 @@ export function ditherDensity(depth) {
 /** Whether the ordered-dither cell at (col, row) is lit at a density 0..1. */
 export const ditherOn = (col, row, density) => (BAYER_8[row & 7][col & 7] + 0.5) / 64 < density;
 
-/** The area's top edge (0..1 from the top) at x (0..1), or null outside the series. */
-function edgeAt(points, x) {
-  if (points.length < 2 || x < points[0][0] || x > points.at(-1)[0]) return null;
+/**
+ * The area's top edge (0..1 from the top) at x (0..1), or null outside the series,
+ * for x that only grows (one column after another). Each call's segment is the first
+ * from the start whose end is at or past x; every point before the last call's segment
+ * ends before that x, so the search goes on from there instead of from the start.
+ */
+function edgeWalker(points) {
   let i = 1;
-  while (i < points.length - 1 && points[i][0] < x) i += 1;
-  const [x0, y0] = points[i - 1];
-  const [x1, y1] = points[i];
-  return x1 === x0 ? y1 : y0 + ((x - x0) / (x1 - x0)) * (y1 - y0);
+  return (x) => {
+    if (points.length < 2 || x < points[0][0] || x > points.at(-1)[0]) return null;
+    while (i < points.length - 1 && points[i][0] < x) i += 1;
+    const [x0, y0] = points[i - 1];
+    const [x1, y1] = points[i];
+    return x1 === x0 ? y1 : y0 + ((x - x0) / (x1 - x0)) * (y1 - y0);
+  };
 }
 
 /**
@@ -37,10 +44,22 @@ function edgeAt(points, x) {
 export function ditherCells({ cols, rows, series }) {
   const fill = new Int16Array(cols * rows).fill(-1);
   const edge = new Int16Array(cols * rows).fill(-1);
+  // Each row's density under an edge at `top`: the same for every column with that top.
+  const densities = new Map();
+  const densityUnder = (top) => {
+    let d = densities.get(top);
+    if (!d) {
+      d = new Float64Array(Math.max(0, Math.ceil(rows)) || 0);
+      for (let r = top + 1; r < rows; r += 1) d[r] = ditherDensity((r - top) / Math.max(1, rows - top));
+      densities.set(top, d);
+    }
+    return d;
+  };
   series.forEach((s, si) => {
     let prevTop = null;
+    const edgeAt = edgeWalker(s.points);
     for (let c = 0; c < cols; c += 1) {
-      const y = edgeAt(s.points, (c + 0.5) / cols);
+      const y = edgeAt((c + 0.5) / cols);
       if (y === null) {
         prevTop = null;
         continue;
@@ -54,8 +73,9 @@ export function ditherCells({ cols, rows, series }) {
       const lineOn = !s.dashed || c % 3 !== 2;
       for (let r = from; r <= to && lineOn; r += 1) edge[r * cols + c] = si;
       // The series index shifts the Bayer phase so overlapping areas interleave.
+      const density = densityUnder(top);
       for (let r = top + 1; r < rows; r += 1) {
-        if (ditherOn(c + si * 4, r, ditherDensity((r - top) / Math.max(1, rows - top)))) fill[r * cols + c] = si;
+        if (ditherOn(c + si * 4, r, density[r])) fill[r * cols + c] = si;
       }
     }
   });

@@ -305,7 +305,7 @@ export function createT3Plus(deps) {
     const devices = deviceList();
     const edit = state.editScope;
     const base = isBaseScope(edit);
-    panel.update({
+    getPanel().update({
       ...state,
       // The values of the scope being edited (what is drawn may be the open profile's).
       settings: resolveSettings(state.base, state.scopes, edit),
@@ -351,7 +351,7 @@ export function createT3Plus(deps) {
   }
   /** What Settings shows changed: brought up to date now if it is on screen, else once it is put there. */
   function panelChanged() {
-    if (panel.element.isConnected) updatePanel();
+    if (builtPanel?.element.isConnected) updatePanel();
     else panelStale = true;
   }
 
@@ -878,7 +878,7 @@ export function createT3Plus(deps) {
     const look = state.settings;
     const g = look.composerGradient;
     const theme = computeComposerTheme(look, state.imageUrl, sampleLightUrl(look));
-    const preview = panel.element.isConnected ? panel.element.querySelector(".t3plus-preview-pane") : null;
+    const preview = builtPanel?.element.isConnected ? builtPanel.element.querySelector(".t3plus-preview-pane") : null;
     // With t3+'s settings open, the live preview is what is on screen: T3 keeps the
     // last thread rendered behind its Settings, and drawn into that pane instead, the
     // preview only ever showed the CSS look (no Grain, Spectrum or pixel size).
@@ -1009,9 +1009,9 @@ export function createT3Plus(deps) {
   function syncProfilePreview() {
     const renderer = deps.previewRenderer;
     if (!renderer) return;
-    const host = panel.element.isConnected && SETTINGS_ROUTE.test(routePath()) ? panel.element.querySelector(".t3plus-pp-pane") : null;
+    const host = builtPanel?.element.isConnected && SETTINGS_ROUTE.test(routePath()) ? builtPanel.element.querySelector(".t3plus-pp-pane") : null;
     const g = state.settings.composerGradient;
-    const accent = panel.profilePreviewAccent?.() ?? g.accent;
+    const accent = builtPanel?.profilePreviewAccent?.() ?? g.accent;
     renderer.update({
       // The glow only (an image keeps its own colors): the preview shows its CSS glow otherwise.
       mode: host && g.enabled && g.dither && g.mode !== "image" ? "half-circle" : null,
@@ -1024,7 +1024,10 @@ export function createT3Plus(deps) {
   // ---------- Bot hover cards ----------
 
   function syncHoverCards({ fromPopup = false } = {}) {
-    if (state.settings.sidebar.bots && state.bots.length) {
+    // Both decorate only inside T3's tooltip popups: with none open there is nothing to do.
+    // Screenshot mode always goes on (its bot labels are handed out here).
+    const popupOpen = demoOn() || demo.active || doc.querySelector(T3_SELECTORS.tooltipPopup);
+    if (state.settings.sidebar.bots && state.bots.length && popupOpen) {
       const byTitle = new Map(demoBots(state.bots).map((b) => [b.thread.title.trim(), b]));
       decorateBotHoverCards(doc, byTitle, paintedPrefs(state.bots), demo.active ? demo.realText : null);
       relabelBotTooltips(doc, byTitle);
@@ -1429,15 +1432,16 @@ export function createT3Plus(deps) {
     if (container) {
       // Put (back) on the page: drawn there again, and its faces (the bots' chips, the
       // preview's) join the sprite clock again, which let go of them while they were off it.
+      const panel = getPanel();
       if (!panel.element.isConnected) panelStale = true;
       ensurePanelMounted(container, panel.element);
-    } else {
+    } else if (builtPanel) {
       // Leaving Settings (T3 may have taken the page down with the panel in it, which
       // leaves the panel a child of the detached page: parentNode, as for the entry).
-      if (panel.element.parentNode) panel.element.remove();
-      panel.leave();
+      if (builtPanel.element.parentNode) builtPanel.element.remove();
+      builtPanel.leave();
     }
-    if (panelStale && panel.element.isConnected) updatePanel();
+    if (panelStale && builtPanel?.element.isConnected) updatePanel();
   }
 
   // While t3+'s section is open, T3's sections in the page's column and the header's page
@@ -1895,7 +1899,10 @@ export function createT3Plus(deps) {
     },
     onClose: (latest) => deps.updates?.toastDone(latest),
   });
-  const panel = createAppearancePanel(doc, actions, { desktop: Boolean(deps.desktop), version: deps.version ?? null });
+  // t3+'s Settings section, built the first time it is wanted (Settings opened, or asked
+  // for through app.panel): most windows never open it, and it is hundreds of elements.
+  let builtPanel = null;
+  const getPanel = () => (builtPanel ??= createAppearancePanel(doc, actions, { desktop: Boolean(deps.desktop), version: deps.version ?? null }));
   const home = createHomeView(doc);
   const detailsPool = createHomeView(doc, { variant: "pool" });
   const usageDither = createUsageDither(doc);
@@ -2097,7 +2104,9 @@ export function createT3Plus(deps) {
       if (handed("home") && (findHero() || detailsPool.element.isConnected)) refreshHomeFeed();
       if (handed("threads") && state.view.view === "status" && deps.threadsFeed && !threadsLoading) refreshThreadsFeed();
     },
-    panel,
+    get panel() {
+      return getPanel();
+    },
     watcher,
     actions,
     async start() {
@@ -2107,7 +2116,7 @@ export function createT3Plus(deps) {
       // gone), its listener goes too, and a copy stopped first never starts one.
       if (deps.mirror) unsubscribers.push(deps.mirror());
       // A copy orphaned by an extension reload may have left its UI behind.
-      doc.getElementById(panel.element.id)?.remove();
+      doc.getElementById(T3PLUS.panelId)?.remove();
       for (const old of doc.querySelectorAll("[data-t3plus-settings-nav]")) old.closest("li")?.remove();
       doc.addEventListener("click", onSettingsClick, true);
       unsubscribers.push(() => doc.removeEventListener("click", onSettingsClick, true));
@@ -2236,8 +2245,8 @@ export function createT3Plus(deps) {
       for (const t of botFeedQueue.splice(0)) win.clearTimeout(t);
       stopSprites();
       for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
-      panel.element.remove();
-      panel.leave();
+      builtPanel?.element.remove();
+      builtPanel?.leave();
       settingsNav.setActive(false); // the current settings page's entry's aria-current back, if t3+ had it
       settingsNav.element.remove();
       home.element.remove();

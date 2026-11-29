@@ -220,8 +220,24 @@ function matches(event, s, mac) {
   return eventKeys(event).has(s.key);
 }
 
-/** The command T3 runs for `event` (the last matching rule whose `when` holds), or null. */
+/**
+ * The command T3 runs for `event` (the last matching rule whose `when` holds), or null.
+ * `context` may be a function giving it: then it is asked for only when a rule matches
+ * the key and has a `when` (most keys match none, and the context is read from the page;
+ * profiles.js always hands one that returns an object).
+ */
 export function commandFor(event, rules, mac, context) {
+  if (typeof context === "function") {
+    // Both checks are pure, so which goes first does not change the result.
+    let ctx = null;
+    for (let i = rules.length - 1; i >= 0; i -= 1) {
+      const r = rules[i];
+      if (!matches(event, r.shortcut, mac)) continue;
+      if (r.when && !evaluate(r.when, (ctx ??= context()))) continue;
+      return r.command;
+    }
+    return null;
+  }
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const r = rules[i];
     if (r.when && !evaluate(r.when, context)) continue;

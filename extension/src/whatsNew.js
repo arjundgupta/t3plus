@@ -9,6 +9,12 @@ import { STORAGE_KEYS, T3PLUS } from "./config.js";
 
 export const WHATS_NEW = Object.freeze([
   {
+    version: "0.23.6",
+    notes: [
+      ["Faster", "Usage logs, charts, Settings and profiles do less work. Nothing else changed."],
+    ],
+  },
+  {
     version: "0.23.5",
     notes: [
       ["Pool charts after a reset", "The new week's line fills the chart instead of starting partway across."],
