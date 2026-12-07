@@ -317,9 +317,18 @@ test("bots: only the threads asked for or marked go into the feed, at most 64 (t
   await worker.call("dispose");
 });
 
-test("dispose: the T3 session the home feed held is revoked, once", async (t) => {
+/** T3's migrations table, at `id` (96: T3 0.1.10, the oldest t3+ supports; 133: T3 0.1.14). */
+function migrated(home, id) {
+  const db = new DatabaseSync(join(home, "t3", "userdata", "statev2.sqlite"));
+  db.exec("CREATE TABLE IF NOT EXISTS effect_sql_migrations (migration_id integer PRIMARY KEY NOT NULL, created_at datetime NOT NULL DEFAULT current_timestamp, name VARCHAR(255) NOT NULL)");
+  db.prepare("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?, ?)").run(id, "Test");
+  db.close();
+}
+
+test("dispose: the T3 session the home feed held is revoked, once (T3 0.1.10 revokes in its database, server or not)", async (t) => {
   const f = makeHome(t);
   f.close();
+  migrated(f.home, 96);
   writeFileSync(join(f.home, "t3", "userdata", "server-runtime.json"), JSON.stringify({ port: 4999 }));
   t.mock.method(globalThis, "fetch", async () => { throw new Error("connect ECONNREFUSED"); }); // the session is issued, the read fails, the session kept
   const cli = fakeCli(f);

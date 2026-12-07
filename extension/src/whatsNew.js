@@ -9,6 +9,14 @@ import { STORAGE_KEYS, T3PLUS } from "./config.js";
 
 export const WHATS_NEW = Object.freeze([
   {
+    version: "0.24.0",
+    notes: [
+      ["Newer T3 Code", "t3+ works with T3 Code 0.1.14 and later. T3 restarts once when it opens, so t3+ can load."],
+      ["Made for the newer T3", "bots in rearranged rows, the Status view's new states, T3's new thread keys and usage access on the Usage card."],
+      ["Fixes", "no false warnings on empty threads or on Usage, and Ctrl+Shift+1-9 can be recorded in T3's keybinding settings."],
+    ],
+  },
+  {
     version: "0.23.6",
     notes: [
       ["Faster", "Usage logs, charts, Settings and profiles do less work. Nothing else changed."],

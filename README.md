@@ -18,16 +18,31 @@ You need macOS, the T3 Code desktop app and Node 22.2+. Copy this to your coding
 Install t3+ for T3 Code on this Mac:
 1. git clone https://github.com/arjundgupta/t3plus ~/.t3plus
 2. sh ~/.t3plus/build.sh   (needs Node 22.2 or newer)
-3. With T3 Code open: node ~/.t3plus/t3plus.mjs on
-4. Load it every time T3 Code starts:
+3. Load it every time T3 Code starts:
    mkdir -p ~/Library/LaunchAgents && sed "s#__HOME__#$HOME#g" ~/.t3plus/launchd/com.t3plus.autostart.plist > ~/Library/LaunchAgents/com.t3plus.autostart.plist && (launchctl bootout gui/$(id -u)/com.t3plus.autostart 2>/dev/null; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3plus.autostart.plist)
+4. With T3 Code open: node ~/.t3plus/t3plus.mjs on
+   If it says T3 Code was started without its DevTools port: node ~/.t3plus/t3plus.mjs relaunch
 ```
 
 Settings are in T3 Code under Settings → t3+.
 
 - **Update:** t3+ tells you when a new version is out. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh && node ~/.t3plus/t3plus.mjs on`.
 - **Turn off:** `node ~/.t3plus/t3plus.mjs off` (it loads again when T3 Code restarts)
-- **Uninstall:** `launchctl bootout gui/$(id -u)/com.t3plus.autostart; rm ~/Library/LaunchAgents/com.t3plus.autostart.plist; node ~/.t3plus/t3plus.mjs off; rm -rf ~/.t3plus`
+- **Uninstall:** `launchctl bootout gui/$(id -u)/com.t3plus.autostart; rm ~/Library/LaunchAgents/com.t3plus.autostart.plist; node ~/.t3plus/t3plus.mjs off; rm -rf ~/.t3plus`, then quit and reopen T3 Code.
+
+### How it loads
+
+Older T3 Code versions let t3+ in through their debugger, which t3+ opens for a moment at each launch.
+
+Newer T3 Code versions (0.1.14 and later) turned that off. There t3+ uses T3's DevTools port, which T3 opens only when it starts with it:
+
+- When you open T3 Code normally, t3+ restarts it once right away with the port on. You see it close and reopen.
+- Like quitting, the restart stops what T3 is running: agent turns and terminals. So t3+ does not restart T3 while an agent works. Run `node ~/.t3plus/t3plus.mjs relaunch` when it is done.
+- To turn the restart off, add `"relaunch": false` to `~/.t3plus/config.json` and run `node ~/.t3plus/t3plus.mjs relaunch` when you want t3+.
+- `node ~/.t3plus/t3plus.mjs launch` opens T3 Code with the port when it is not running.
+- While T3 Code runs with its DevTools port, any program on this Mac, under any user account, can connect to it on 127.0.0.1 and run code in T3's window: it can read what T3 shows and run commands as you through T3. The port closes when T3 Code quits. `off` does not close it.
+
+**T3 Code closes right after it opens?** You have t3+ 0.23 or older with a newer T3 Code. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh`, then open T3 Code.
 
 ## Glow and glass
 

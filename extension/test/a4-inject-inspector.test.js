@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,13 +46,18 @@ async function standInApp(t, code = "") {
   });
   return { port, pid: child.pid };
 }
-/** A fake `ps` that lists `pid` (if any) as the T3 Code app, and notes each call. */
+/** A fake `ps` that lists `pid` (if any) as the T3 Code app, and notes each call. The app's
+ *  bundle is a scratch one, never an installed T3's: its framework carries T3 0.1.10's fuses
+ *  (the inspector on), so these tests take the inspector's way, as that T3 does. */
 function fakePs(t, pid = null) {
   const dir = scratch(t, "t3plus-ps-");
   const calls = join(dir, "calls");
-  const row = pid === null ? "" : `printf '%s 1 /Applications/T3 Code.app/Contents/MacOS/T3 Code\\n' ${pid}\n`;
+  const row = pid === null ? "" : `printf '%s 1 ${dir}/T3 Code.app/Contents/MacOS/T3 Code\\n' ${pid}\n`;
   writeFileSync(join(dir, "ps"), `#!/bin/sh\necho "$*" >> '${calls}'\n${row}`);
   chmodSync(join(dir, "ps"), 0o755);
+  const framework = join(dir, "T3 Code.app", "Contents", "Frameworks", "Electron Framework.framework");
+  mkdirSync(framework, { recursive: true });
+  writeFileSync(join(framework, "Electron Framework"), Buffer.concat([Buffer.alloc(4096, 0x41), Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"), Buffer.from([1, 9]), Buffer.from("101100011")]));
   return { dir, calls };
 }
 /** Runs the CLI with only the fake `ps` on its PATH and the stand-in's port as T3's. */
@@ -125,7 +130,7 @@ test("a mistyped command fails at once, in one line, without looking for T3 or o
   const { code, out, err } = await cli(t, ["stauts"], { ps, port: await freePort() }).done;
   assert.equal(code, 1);
   assert.equal(out, "");
-  assert.equal(err, "t3+: unknown command stauts (on, off or status)\n");
+  assert.equal(err, "t3+: unknown command stauts (on, off, status, relaunch or launch)\n");
   assert.equal(existsSync(ps.calls), false, "ps was never run");
 });
 

@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 // windows (web contents) whose page runs the guard each script starts with, IPC, and a stand-in
 // for the feeds module. Never T3 itself.
 const LOADER = fileURLToPath(new URL("../../inject/main-loader.js", import.meta.url));
+// The part both loaders share, from this repository (the stand-in home has only the built files).
+const HUB = fileURLToPath(new URL("../../inject/hub.js", import.meta.url));
 const APP = "t3code://app";
 const nodeRequire = createRequire(import.meta.url);
 const flush = async () => { for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r)); };
@@ -129,7 +131,7 @@ function makeHome(t) {
 /** Evaluates the loader as the inspector does: `require` is there while it is evaluated, gone after. */
 function runLoader({ home, feeds }, { electron }) {
   const source = readFileSync(LOADER, "utf8").replace("__APP_ORIGIN__", JSON.stringify(APP));
-  const require = (name) => (name === "electron" ? electron : name === "os" ? { ...os, homedir: () => home } : name.endsWith(join("inject", "feeds.js")) ? feeds.create : nodeRequire(name));
+  const require = (name) => (name === "electron" ? electron : name === "os" ? { ...os, homedir: () => home } : name.endsWith(join("inject", "feeds.js")) ? feeds.create : name.endsWith(join("inject", "hub.js")) ? nodeRequire(HUB) : nodeRequire(name));
   require.resolve = (name) => name;
   require.cache = {};
   globalThis.require = require;
@@ -175,6 +177,19 @@ test("loader: with its files missing, `on` changes nothing: the copy running kee
   win.tell("ask", { kind: "threads" });
   await flush();
   assert.deepEqual(env.calls, [["threads"]], "it still answers the page");
+});
+
+test("loader: a page that says it is hidden gets no fresh feed for its ask", async (t) => {
+  const env = makeHome(t);
+  const T3 = fakeElectron();
+  const win = T3.window(1);
+  await runLoader(env, T3);
+  win.tell("ask", { kind: "threads", hidden: true });
+  await flush();
+  assert.deepEqual(env.calls, [], "nothing published for a hidden page");
+  win.tell("ask", { kind: "threads", hidden: false });
+  await flush();
+  assert.deepEqual(env.calls, [["threads"]]);
 });
 
 test("loader: the page asking for the Status feed every 2 s gets a fresh copy each time, not every other time", async (t) => {

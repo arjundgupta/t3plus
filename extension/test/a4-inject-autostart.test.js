@@ -4,9 +4,10 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { backendReady, explain, t3Home } from "../../autostart.mjs";
+import { backendReady, explain, runUnderWay, t3Home } from "../../autostart.mjs";
 
 // autostart.mjs, run by the launch agent at every T3 launch: its pieces, never its main part
 // (which would load t3+ into a running T3).
@@ -60,4 +61,70 @@ test("the app's backend is up once the server its runtime file names answers, an
   assert.equal(await backendReady(process.ppid, runtime), true);
   assert.equal(await backendReady(process.pid, runtime), false, "a server that is another app's");
   assert.equal(await backendReady(process.ppid, join(dir, "missing.json")), false);
+});
+
+test("whether an agent is at work in T3: a run under way in its database, read only; null when that cannot be told", (t) => {
+  const home = scratch(t);
+  assert.equal(runUnderWay(home), null, "no database");
+  mkdirSync(join(home, "userdata"));
+  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
+  t.after(() => db.close());
+  db.exec("CREATE TABLE other (x)");
+  assert.equal(runUnderWay(home), null, "a database without T3's runs");
+  db.exec("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)");
+  const add = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)");
+  for (const status of ["completed", "failed", "interrupted", "cancelled", "rolled_back", "queued"]) add.run(`run-${status}`, "thread-1", status);
+  assert.equal(runUnderWay(home), false, "runs that are over, or held in the queue");
+  // The runs T3 shows as active: setting up, starting, running, waiting on you.
+  for (const status of ["preparing", "starting", "running", "waiting"]) {
+    db.exec("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-now'");
+    add.run("run-now", "thread-2", status);
+    assert.equal(runUnderWay(home), true, status);
+  }
+});
+
+/** runUnderWay(home) in a Node of its own (started with `flags`): what it prints, also a moment later. */
+function underWayIn(t, home, flags = [], env = {}) {
+  const url = new URL("../../autostart.mjs", import.meta.url).href;
+  // Not autostart.mjs as the script (argv[1]): its main part must not run. Nor is there a `ps`.
+  const code = `const m = await import(${JSON.stringify(url)}); console.log(m.runUnderWay(${JSON.stringify(home)})); await new Promise((r) => setTimeout(r, 50));`;
+  return spawnSync(process.execPath, [...flags, "--input-type=module", "-e", code], { encoding: "utf8", env: { HOME: home, PATH: scratch(t), ...env } });
+}
+
+test("reading T3's database prints no Node warning, also when autostart goes on afterwards", (t) => {
+  const home = scratch(t);
+  mkdirSync(join(home, "userdata"));
+  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
+  db.exec("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)");
+  db.close();
+  const run = underWayIn(t, home);
+  assert.equal(run.stdout, "false\n");
+  assert.equal(run.stderr, "");
+});
+
+test("on a Node without node:sqlite (before 22.13), whether an agent is at work is read with macOS's sqlite3", (t) => {
+  // Such a Node, as this one is with node:sqlite turned off.
+  const without = ["--no-experimental-sqlite"];
+  const probe = spawnSync(process.execPath, [...without, "-e", "try { require('node:sqlite'); console.log('has it') } catch { console.log('none') }"], { encoding: "utf8" });
+  if (probe.stdout !== "none\n") return t.skip("this Node keeps node:sqlite on");
+  const home = scratch(t);
+  assert.equal(underWayIn(t, home, without).stdout, "null\n", "no database");
+  mkdirSync(join(home, "userdata"));
+  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
+  t.after(() => db.close());
+  db.exec("CREATE TABLE other (x)");
+  assert.equal(underWayIn(t, home, without).stdout, "null\n", "a database without T3's runs");
+  db.exec("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)");
+  const add = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)");
+  add.run("run-done", "thread-1", "completed");
+  // Your own sqlite3 settings, which change what it prints, are not read: here XDG_CONFIG_HOME's.
+  const config = scratch(t);
+  mkdirSync(join(config, "sqlite3"));
+  writeFileSync(join(config, "sqlite3", "sqliterc"), ".headers on\n.mode box\n");
+  const env = { XDG_CONFIG_HOME: config };
+  assert.equal(underWayIn(t, home, without, env).stdout, "false\n");
+  add.run("run-now", "thread-2", "waiting");
+  const run = underWayIn(t, home, without, env);
+  assert.equal(run.stdout, "true\n");
+  assert.equal(run.stderr, "");
 });

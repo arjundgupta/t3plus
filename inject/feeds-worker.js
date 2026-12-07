@@ -3,7 +3,7 @@
 // feed write, happens here, so T3's main thread only passes two small messages
 // per publish. T3's database is opened read-only. The one thing t3+ makes in T3 is
 // the read-only API session for the home feed (T3's CLI issues it; it is reused for
-// a quarter of an hour, then revoked), which T3 records like any session.
+// a quarter of an hour, then revoked or left to expire), which T3 records like any session.
 "use strict";
 const { parentPort, workerData, threadId } = require("worker_threads");
 const fs = require("fs");
@@ -29,6 +29,71 @@ function db() {
   return new DatabaseSync(path.join(cfg.t3Home, "userdata", "statev2.sqlite"), { readOnly: true });
 }
 const json = (s) => { try { return JSON.parse(s); } catch { return null; } };
+// T3's database version, its last migration: what T3 0.1.14 changed is read its new way only on
+// a newer database. The oldest T3 that t3+ supports (0.1.10) ends at 96, 0.1.14 later. Null when
+// there is no such table (not T3's database). A database keeps its migrations when you go back
+// to 0.1.10, which runs on it: there the running server's version says which T3 it is.
+const OLD_T3_MIGRATION = 96;
+const OLD_T3_VERSION = "0.1.10-nightly.20261116.4800";
+function migrationOf(conn) {
+  try {
+    const m = conn.prepare("SELECT max(migration_id) AS m FROM effect_sql_migrations").get()?.m;
+    return typeof m === "number" ? m : null;
+  } catch {
+    return null;
+  }
+}
+/** The migration of T3's database as it is now (null: none to read). */
+function t3Migration() {
+  let conn;
+  try { conn = db(); } catch { return null; }
+  try { return migrationOf(conn); } finally { conn.close(); }
+}
+/**
+ * The order of two versions as semver has it (a release after its nightlies), or null when
+ * either is no version.
+ */
+function compareVersions(a, b) {
+  const parse = (v) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(typeof v === "string" ? v.trim() : "");
+    return m ? { core: m.slice(1, 4).map(BigInt), pre: m[4] ? m[4].split(".") : [] } : null;
+  };
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return null;
+  const order = (p, q) => (p === q ? 0 : p < q ? -1 : 1);
+  for (let i = 0; i < 3; i += 1) if (x.core[i] !== y.core[i]) return order(x.core[i], y.core[i]);
+  if (!x.pre.length || !y.pre.length) return order(!x.pre.length, !y.pre.length);
+  for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i += 1) {
+    const [p, q] = [x.pre[i], y.pre[i]];
+    if (p === q) continue;
+    const [pn, qn] = [/^\d+$/.test(p), /^\d+$/.test(q)];
+    // Numbers by their value, before words; words by their characters.
+    return pn && qn ? order(BigInt(p), BigInt(q)) : pn !== qn ? (pn ? -1 : 1) : order(p, q);
+  }
+  return order(x.pre.length, y.pre.length);
+}
+// The version of T3's server, as it wrote it into its runtime file when it started (serverVersion:
+// every T3 that t3+ supports writes it, the version its environment descriptor reports, and T3
+// reads it there itself). Only while the process the file names runs; the file read again only
+// when it changes. Null: no server, or one that names no version.
+const RUNTIME_FILE = path.join(cfg.t3Home, "userdata", "server-runtime.json");
+let runtimeRead = { stamp: undefined, pid: null, version: null };
+function t3Version() {
+  let stamp = null;
+  try { const st = fs.statSync(RUNTIME_FILE); stamp = st.mtimeMs + ":" + st.size; } catch {}
+  if (stamp !== runtimeRead.stamp) {
+    const runtime = stamp === null ? null : (() => { try { return JSON.parse(fs.readFileSync(RUNTIME_FILE, "utf8")); } catch { return null; } })();
+    const version = typeof runtime?.serverVersion === "string" ? runtime.serverVersion.trim() : "";
+    runtimeRead = { stamp, pid: typeof runtime?.pid === "number" ? runtime.pid : null, version: version || null };
+  }
+  return runtimeRead.pid !== null && processAlive(runtimeRead.pid) ? runtimeRead.version : null;
+}
+/** T3 0.1.14's rules: a newer database, unless the server running on it is 0.1.10 or older (an unknown one: the database says). */
+function isNewerT3(migration, version = t3Version()) {
+  if (migration === null || migration <= OLD_T3_MIGRATION) return false;
+  return (compareVersions(version, OLD_T3_VERSION) ?? 1) > 0;
+}
 
 /** Markdown to one plain line: drop code fences, links, emphasis and headings. */
 function plain(text) {
@@ -415,8 +480,35 @@ function withSubagents(files, nativeId) {
 // tier, the ids counted); a cache from before is read again from the logs once.
 const SPEND_CACHE_VERSION = 4;
 const SPEND_KEEP_MS = 30 * 86400000;
+// T3 0.1.14 asks before it reads a provider's usage files (settings.json, each provider
+// instance's usageAccess). One you would not let T3 read is not read here either: a driver
+// counts as refused when one of its instances says no and none that is on says yes. Read again
+// when the file changes; an older T3 has no answers.
+const SETTINGS_FILE = path.join(cfg.t3Home, "userdata", "settings.json");
+let settingsStamp = null;
+let refused = new Set();
+function refusedDrivers() {
+  let stamp = null;
+  try { const st = fs.statSync(SETTINGS_FILE); stamp = st.mtimeMs + ":" + st.size; } catch {}
+  if (stamp === settingsStamp) return refused;
+  settingsStamp = stamp;
+  const answers = new Map(); // driver -> its instances' answers
+  try {
+    const instances = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8"))?.providerInstances;
+    for (const i of Object.values(instances && typeof instances === "object" ? instances : {})) {
+      if (typeof i?.driver !== "string" || (i.usageAccess !== "allowed" && i.usageAccess !== "denied")) continue;
+      // T3 reads no usage for an instance that is off, so its yes does not count here either.
+      if (i.usageAccess === "allowed" && (i.enabled === false || i.config?.enabled === false)) continue;
+      if (!answers.has(i.driver)) answers.set(i.driver, new Set());
+      answers.get(i.driver).add(i.usageAccess);
+    }
+  } catch {}
+  refused = new Set([...answers].filter(([, a]) => a.has("denied") && !a.has("allowed")).map(([driver]) => driver));
+  return refused;
+}
 function spendFor(conn, threadIds) {
   loadRates();
+  const notRead = refusedDrivers();
   if (!spendCache) {
     try {
       const cached = JSON.parse(fs.readFileSync(SPEND_CACHE, "utf8"));
@@ -439,6 +531,8 @@ function spendFor(conn, threadIds) {
       const ref = json(row.payload_json)?.nativeThreadRef;
       if (ref?.nativeId && ref?.driver) refs.add(ref.driver + ":" + ref.nativeId);
     }
+    // A thread with a session on a refused provider has no spend (its logs are not read).
+    if ([...refs].some((ref) => notRead.has(ref.slice(0, ref.indexOf(":"))))) continue;
     let entry = spendCache[threadId] || { files: {}, agg: {} };
     const files = [];
     for (const ref of refs) {
@@ -622,13 +716,53 @@ const run = (args) => new Promise((resolve, reject) => cp.execFile(t3Cli, args, 
 // One read-only session for several publishes, not one per publish: T3 keeps a row
 // for every session it ever issued (revoked ones too), so a fresh one every five
 // minutes left a trail in T3's database. It is held in this worker only, never
-// written or logged, and revoked when a new one replaces it or the worker is disposed.
+// written or logged, and revoked when a new one replaces it or the worker is disposed
+// (where that is safe and worth it: revoke below).
 const SESSION_TTL_MIN = 15;
 let held = null; // { token, sessionId, until }
-const revoke = (id) => run(["auth", "session", "revoke", "--base-dir", t3Home, id]).catch((e) => log("session revoke failed:", e && e.message));
+// Signal 0 only asks whether the process is there (T3's own check: EPERM means it is).
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+}
+/** Whether T3's server is up: its runtime file names a live process, and it answers there. */
+async function serverAnswers() {
+  try {
+    const runtime = JSON.parse(fs.readFileSync(path.join(t3Home, "userdata", "server-runtime.json"), "utf8"));
+    if (typeof runtime.pid === "number" && !processAlive(runtime.pid)) return false;
+    const answer = await fetch("http://127.0.0.1:" + (runtime.port || 3773) + "/.well-known/t3/environment", { signal: AbortSignal.timeout(2000) });
+    return answer.ok !== false;
+  } catch {
+    return false;
+  }
+}
+// T3 0.1.14's CLI revokes through the running server, with a short-lived session of its own,
+// and with no server running it takes the server's lock and clears its runtime file. So there
+// (and where T3's database says nothing) a session is revoked only while the server answers,
+// and not when replaced (it ends within two minutes then anyway); else it is left to expire.
+// An older T3's CLI revokes in its database, server or not, as before.
+async function revoke(id, { replaced = false } = {}) {
+  const migration = t3Migration();
+  if (migration === null || isNewerT3(migration)) {
+    if (replaced) return;
+    if (!(await serverAnswers())) {
+      log("session revoke skipped: T3's server is not running (the session expires on its own)");
+      return;
+    }
+  }
+  try {
+    await run(["auth", "session", "revoke", "--base-dir", t3Home, id]);
+  } catch (e) {
+    log("session revoke failed:", e && e.message);
+  }
+}
 async function sessionNow() {
   if (held && held.until - Date.now() > 90 * 1000) return held;
-  if (held) revoke(held.sessionId);
+  if (held) revoke(held.sessionId, { replaced: true });
   held = null;
   const issued = await run(["auth", "session", "issue", "--base-dir", t3Home, "--ttl", SESSION_TTL_MIN + "m", "--label", "t3plus home feed", "--json", "--scope", "orchestration:read", "--scope", "diagnostics:read"]);
   let session;
@@ -743,6 +877,19 @@ const safeLabel = (text, fallback) => { const t = String(text || "").trim(); ret
 // Kept in the worker: the feed, which the page copies into T3's storage, has no use for it.
 const accountKey = (id) => "a" + shortHash(String(id));
 function limits(providers, sources) {
+  // HTTP quota sources (T3 0.1.14 on): accounts with no driver, e-mail or plan, each for the
+  // provider instance it names (left out when T3 lists no such instance that is on). One is
+  // used only for an instance with no limits of its own. T3 shows a quota beside the limits an
+  // instance reads, never in their place, and pools none on its Usage page.
+  const own = new Map(providers.filter((p) => p.enabled !== false && p.instanceId).map((p) => [p.instanceId, { driver: p.driver || p.provider || "", windows: (p.usageLimits?.windows || []).map(cleanWindow).filter(Boolean) }]));
+  const quotas = [];
+  for (const s of sources) {
+    for (const a of s.quotaAccounts || []) {
+      const instance = own.get(a?.providerInstanceId);
+      const windows = (a?.windows || []).map(cleanWindow).filter(Boolean);
+      if (instance?.driver && !instance.windows.length && windows.length) quotas.push({ driver: instance.driver, key: accountKey(s.id + ":" + a.id), label: a.label, windows, checkedAt: s.checkedAt });
+    }
+  }
   const claude = [];
   for (const p of providers) {
     const driver = p.driver || p.provider || "";
@@ -779,8 +926,13 @@ function limits(providers, sources) {
       }
     }
   }
+  // Claude quotas after those: T3 shows a hub's accounts and a quota side by side.
+  for (const q of quotas) {
+    if (q.driver === "claudeAgent") claude.push({ key: q.key, label: safeLabel(q.label, "Claude " + (claude.length + 1)), plan: "", windows: q.windows, checkedAt: q.checkedAt });
+  }
   if (!codex) {
-    // No hub: the Codex accounts T3 itself is signed in to (every instance, not the last one).
+    // No hub: the Codex accounts T3 itself is signed in to (every instance, not the last one),
+    // and an HTTP quota source's for an instance that reports none.
     const accounts = [];
     let checkedAt = null;
     for (const p of providers) {
@@ -789,6 +941,11 @@ function limits(providers, sources) {
       if (!windows.length) continue;
       accounts.push({ label: safeLabel(p.displayName, "Codex"), plan: String(p.auth?.label || "").slice(0, 40), windows });
       checkedAt ||= p.usageLimits.checkedAt;
+    }
+    for (const q of quotas) {
+      if (q.driver !== "codex") continue;
+      accounts.push({ label: safeLabel(q.label, "Codex"), plan: "", windows: q.windows });
+      checkedAt ||= q.checkedAt;
     }
     if (accounts.length) codex = { label: "Codex", checkedAt, accounts };
   }
@@ -896,13 +1053,55 @@ function claudeSeries(history) {
 }
 const codexSeries = (history) => history.filter((h) => h.weekCap).map((h) => [Math.floor(Date.parse(h.t) / 1000), h.weekLeft || 0, h.weekCap]);
 
+const DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
+const PROVIDER_KEY = /^[a-z][\w-]{0,23}$/i;
+/**
+ * The providers whose usage T3 may not read yet: T3 0.1.14 reads a provider's files only once
+ * you allow it, and until you answer, its usage summary lists the provider in accessRequests
+ * (and reads nothing of it). None from an older T3.
+ */
+function usageBlocked(summary) {
+  const blocked = new Set();
+  for (const r of Array.isArray(summary?.accessRequests) ? summary.accessRequests : []) {
+    if (typeof r?.provider === "string" && PROVIDER_KEY.test(r.provider)) blocked.add(r.provider);
+  }
+  return blocked;
+}
+/**
+ * What was kept of `providers` (blocked ones) stays in `next`, day by day: the larger count,
+ * as another of a provider's instances may be read.
+ */
+function keepProviders(next, before, providers, oldest) {
+  const first = new Date(Date.now() - SPEND_DAYS * 86400000).toLocaleDateString("en-CA");
+  for (const [day, was] of Object.entries(before.spend)) {
+    if (!DAY_KEY.test(day) || day < first || !was || typeof was !== "object") continue;
+    for (const p of providers) {
+      const cell = was[p];
+      if (Array.isArray(cell) && (Number(cell[1]) || 0) > (next.spend[day]?.[p]?.[1] ?? 0)) (next.spend[day] ||= {})[p] = cell;
+    }
+  }
+  for (const [day, was] of Object.entries(before.activity)) {
+    if (!DAY_KEY.test(day) || day < oldest || !Array.isArray(was) || !was[1] || typeof was[1] !== "object") continue;
+    const tokens = { ...(next.activity[day]?.[1] || {}) };
+    let more = false;
+    for (const p of providers) {
+      const n = Number(was[1][p]) || 0;
+      if (n > (tokens[p] || 0)) [tokens[p], more] = [n, true];
+    }
+    if (more) next.activity[day] = [Object.values(tokens).reduce((n, v) => n + v, 0), tokens];
+  }
+  const byDay = (o) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  next.spend = byDay(next.spend);
+  next.activity = byDay(next.activity);
+}
 /**
  * Usage per day (spend, tokens) as published, with the days T3 is no longer asked
  * for kept from before (state/usage-kept.json). A failed usage read publishes what
  * there was, not nothing ("No usage recorded" for a cycle, the Activity card
- * switching from tokens to turns).
+ * switching from tokens to turns). So does a provider T3 may not read yet (`blocked`):
+ * its usage comes back once you allow it.
  */
-function usageKept(summary, ok) {
+function usageKept(summary, ok, blocked = new Set()) {
   const file = path.join(stateDir, "usage-kept.json");
   let kept = {};
   try { kept = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch {}
@@ -914,6 +1113,7 @@ function usageKept(summary, ok) {
   for (const day of Object.keys(before.activity).sort()) if (day >= oldest && day < asked) activity[day] = before.activity[day];
   Object.assign(activity, usageActivity(summary));
   const next = { activity, spend: spend(summary) };
+  if (blocked.size) keepProviders(next, before, blocked, oldest);
   try { writeAtomic(file, JSON.stringify(next)); } catch (e) { log("usage copy not kept:", e && e.message); }
   return next;
 }
@@ -930,9 +1130,11 @@ function usageKept(summary, ok) {
 //   interrupted, cancelled, or still taking its checkpoint), and work T3 waits on is still
 //   open: a subagent or tool call (not a command, not a persistent tool), a task the provider
 //   reports that is awaited or more than a command or monitor, or a watched pull request whose
-//   checks may still run (that one before any run too). Or a running run waits on another
-//   thread (T3's t3_thread_wait, or delegate_task waiting) with nothing else in flight but
-//   subagents T3 runs itself.
+//   checks may still run (that one before any run too; T3 0.1.14 on, also one watched until it
+//   merges, a merged one the agent has not read yet, and after a rolled-back run; and a task T3
+//   ran for it that finished while its result is still owed to it). Or a running run waits on
+//   another thread (T3's t3_thread_wait, or delegate_task waiting) with nothing else in flight
+//   but subagents T3 runs itself.
 // - "preparing": a run setting up; "working": a run under way, or the latest run queued, with
 //   goal: true (T3's label "Goal") while the provider thread it runs on pursues an active goal.
 // - "limited": the latest run failed on a usage limit (its own error, not a subagent's), unless
@@ -946,9 +1148,13 @@ function usageKept(summary, ok) {
 // is the latest: runs queued after it, or cancelled before they started, do not change that.
 // A side chat's requests and a running subagent's approvals and cards count for the thread
 // they belong to (as T3 passes them up). Settled and snoozed threads are left out, and the
-// subagents and side chats that are part of another thread (forks are listed). Not read here
-// (T3's own row, when it shows the thread, has them): a run status this T3 does not know
-// ("Failed" there), and two things this machine's T3 server does not have either:
+// subagents and side chats that are part of another thread (forks are listed), a workflow's
+// agent steps and, T3 0.1.14 on, a task another environment delegated here (threadRowsSql).
+// Before T3 0.1.14's rules, so is a thread whose id has a colon, as t3+ read them before
+// (threadStatuses). A copy a thread moved to another environment left here says which thread it
+// continues as (continuesAs, T3 0.1.14 on), for the page to leave it out where that one is
+// listed. Not read here (T3's own row, when it shows the thread, has them): a run status this
+// T3 does not know ("Failed" there), and two things this machine's T3 server does not have either:
 // - "Setting up" for a thread with no run yet. The server makes a launched thread's first run
 //   in the same command as the thread, so what it has is read here ("preparing"); T3's client
 //   shows "Setting up" a moment longer for a draft of its own it is promoting, from its
@@ -1026,10 +1232,14 @@ const IN_FLIGHT = `SELECT json_group_array(json_array(i.type, json_extract(i.pay
 // while a run is setting up, starting or running;
 const INTERRUPTIBLE_RUN = (threadId) => `EXISTS (SELECT 1 FROM orchestration_v2_projection_runs a
   WHERE a.thread_id = ${threadId} AND a.status IN ('preparing', 'starting', 'running') AND NOT ${SILENT_RUN("a")})`;
-// else a watched pull request whose checks may still run,
-const PR_WATCH_AWAITED = (t) => `EXISTS (SELECT 1 FROM json_each(${t}.payload_json, '$.pullRequests') pr
+// else a watched pull request whose checks may still run (T3 0.1.14 on, `newer`: also one the
+// agent watches until it merges, and a merged one, until the agent has read it),
+const PR_WATCH_AWAITED = (t, newer) => `EXISTS (SELECT 1 FROM json_each(${t}.payload_json, '$.pullRequests') pr
   WHERE json_type(pr.value, '$.watch') = 'object' AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
-    AND json_extract(pr.value, '$.snapshot.state') IS NOT 'merged' AND json_type(pr.value, '$.watch.checksPending') IS NOT 'false')`;
+    AND ${newer
+      ? `(json_type(pr.value, '$.watch.checksPending') IS NOT 'false' OR json_extract(pr.value, '$.watch.until') = 'merged'
+      OR json_extract(pr.value, '$.snapshot.state') = 'merged')`
+      : `json_extract(pr.value, '$.snapshot.state') IS NOT 'merged' AND json_type(pr.value, '$.watch.checksPending') IS NOT 'false'`})`;
 // a task the provider reports for the thread (on its active provider thread, if it names one)
 // that is awaited or more than a command or monitor (one of a kind T3 does not know holds),
 const CONSIDERED_PT = (p, t) => `${p}.thread_id = ${t}.thread_id
@@ -1051,13 +1261,29 @@ const ITEM_HOLDS = (t) => `EXISTS (SELECT 1 FROM orchestration_v2_projection_tur
         CROSS JOIN json_each(p2.payload_json, '$.pendingBackgroundTasks') task2
       WHERE ${CONSIDERED_PT("p2", t)}
         AND json_extract(task2.value, '$.taskId') = COALESCE(NULLIF(json_extract(i.payload_json, '$.nativeItemRef.nativeId'), ''), i.turn_item_id)))`;
+// T3 0.1.14 on, also a task T3 ran for the thread (delegate_task) that finished while its
+// result is still owed to it: a delivery claimed or pending, in a run that is not rolled back
+// whose delegated completion is open with a message to deliver (T3's owed delivery: the result
+// is recorded before the run that brings it exists).
+const OWED_DELIVERY = (t) => `EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents task
+    CROSS JOIN orchestration_v2_projection_runs dr ON dr.run_id = task.run_id
+  WHERE task.thread_id = ${t}.thread_id AND task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+    AND task.completion_delivery_state IN ('claimed', 'pending') AND task.origin = 'app_owned'
+    AND dr.status <> 'rolled_back'
+    AND json_extract(dr.payload_json, '$.delegatedCompletion.disposition') = 'open'
+    AND json_extract(dr.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items di
+      WHERE di.node_id = task.subagent_id AND di.thread_id = task.thread_id AND di.type = 'subagent'
+        AND di.status IN ('completed', 'interrupted', 'failed', 'cancelled')))`;
 // Whether such work holds the thread: while no run is setting up, starting or running, after
 // a run that ended ('waiting': its turn is over, its checkpoint still being taken), and before
-// any run for a pull request's watch. Not after a failed run: T3 shows the failure.
+// any run for a pull request's watch (T3 0.1.14 on, after a rolled-back run too: a rewind leaves
+// the watches in place). Not after a failed run: T3 shows the failure.
 const ENDED = "('cancelled', 'completed', 'interrupted', 'waiting')";
-const BACKGROUND_HOLD = (t, r) => `CASE WHEN ${INTERRUPTIBLE_RUN(`${t}.thread_id`)} THEN 0
-    WHEN ${r}.run_id IS NULL THEN ${PR_WATCH_AWAITED(t)}
-    WHEN ${r}.status IN ${ENDED} THEN ${PR_WATCH_AWAITED(t)} OR ${PROVIDER_TASK_HOLDS(t)} OR ${ITEM_HOLDS(t)}
+const BACKGROUND_HOLD = (t, r, newer) => `CASE WHEN ${INTERRUPTIBLE_RUN(`${t}.thread_id`)} THEN 0
+    WHEN ${r}.run_id IS NULL THEN ${PR_WATCH_AWAITED(t, newer)}${newer ? `
+    WHEN ${r}.status = 'rolled_back' THEN ${PR_WATCH_AWAITED(t, newer)}` : ""}
+    WHEN ${r}.status IN ${ENDED} THEN ${PR_WATCH_AWAITED(t, newer)} OR ${PROVIDER_TASK_HOLDS(t)} OR ${ITEM_HOLDS(t)}${newer ? ` OR ${OWED_DELIVERY(t)}` : ""}
     ELSE 0 END`;
 // Whether the goal of the thread's active provider thread is active: T3 then labels "Working"
 // "Goal". Only that provider thread's goal (T3's activeProviderGoalForShell): none without
@@ -1095,33 +1321,103 @@ function waitsOnThread(inFlight) {
 }
 // A git remote as T3's sidebar folder key: "github.com/owner/repo". Kept per folder until
 // its .git/config changes (the feed is read every couple of seconds while shown).
-const repoKeys = new Map(); // root -> { mtime, key }
-function repoKey(root) {
+const repoKeys = new Map(); // root -> { mtime, url, key }
+function repoRemote(root) {
   const file = path.join(root, ".git", "config");
   let mtime;
   try { mtime = fs.statSync(file).mtimeMs; } catch { repoKeys.delete(root); return null; }
   const known = repoKeys.get(root);
-  if (known && known.mtime === mtime) return known.key;
-  const key = readRepoKey(file);
-  repoKeys.set(root, { mtime, key });
-  return key;
+  if (known && known.mtime === mtime) return known;
+  const url = readOriginUrl(file);
+  const remote = { mtime, url, key: url && keyOfRemote(url) };
+  repoKeys.set(root, remote);
+  return remote;
 }
-function readRepoKey(file) {
+function readOriginUrl(file) {
   let config;
   try { config = fs.readFileSync(file, "utf8"); } catch { return null; }
-  const url = (/\[remote "origin"\][^[]*?\burl\s*=\s*(\S+)/.exec(config) || [])[1];
-  if (!url) return null;
+  return (/\[remote "origin"\][^[]*?\burl\s*=\s*(\S+)/.exec(config) || [])[1] ?? null;
+}
+function keyOfRemote(url) {
   const m = /^(?:[a-z+]+:\/\/)?(?:[^@/\s]+@)?([^/:\s]+)(?::\d+)?[:/](.+?)(?:\.git)?\/?$/i.exec(url.trim());
   return m ? `${m[1].toLowerCase()}/${m[2]}` : null;
+}
+// T3 0.1.14 keys an SSH remote by the host its ssh config alias points at ("Host
+// github.com-work" for github.com). Its rules (RepositoryIdentityResolver): a host name, not an
+// address, and for a host with a dot only a public forge (a forge's SSH endpoint may have a name
+// of its own). `ssh -G` prints the configuration ssh would use and connects nowhere. Asked in the
+// background, so a publish never waits on it (the next one has it), and kept a while per host.
+// What it prints is never logged.
+const PUBLIC_FORGES = new Set(["github.com", "origin.cursor.com", "gitlab.com", "git.cafe", "source.tanstack.com", "codeberg.org", "bitbucket.org"]);
+const SCP_SSH_REMOTE = /^[^-@/\\:\s][^/\\:\s]*@[^@:/]+:/;
+// Git reads `host:path` as SSH too (a single letter is a Windows drive, `::` a remote helper).
+const USERLESS_SCP_SSH_REMOTE = /^([^@:/\\\s-][^@:/\\\s]+):(?!:)\/?(?:[^/\s]| )+(?:\/+(?:[^/\s]| )+)*\/*$/u;
+// A leading "-" on the user or host would be read by ssh as an option.
+const SSH_REMOTE = /^((?:ssh:\/\/)?)((?:[^-@/:][^@/:]*@)?)([A-Za-z0-9][A-Za-z0-9._-]*)([:/].*)$/su;
+const SSH_HOST_NAME = /^[a-z0-9][a-z0-9.-]*$/u;
+const IPV4 = /^[\d.]+$/u;
+const SSH_KEEP_MS = 15 * 60 * 1000; // as long as T3 keeps a repository's identity
+const SSH_RETRY_MS = 60 * 1000; // and one it could not read
+const sshHosts = new Map(); // `${user}${host}` -> { at, name (null: none; undefined: not known yet), asking }
+const isSshRemote = (url) => {
+  const s = url.trim();
+  return SCP_SSH_REMOTE.test(s) || s.toLowerCase().startsWith("ssh://") || USERLESS_SCP_SSH_REMOTE.test(s);
+};
+// A remote without the password an ssh:// URL may carry (T3 reads it so; scp-like ones have none).
+function withoutPassword(url) {
+  const trimmed = url.trimStart();
+  const helper = /^([a-z][a-z0-9+.-]*::)([\s\S]*)$/i.exec(trimmed);
+  if (helper) return helper[1] + withoutPassword(helper[2]);
+  const parts = /^([a-z][a-z0-9+.-]*:\/\/)([^/]*)([\s\S]*)$/i.exec(trimmed);
+  if (!parts || !["ssh://", "git+ssh://", "ssh+git://"].includes(parts[1])) return trimmed;
+  const at = parts[2].lastIndexOf("@");
+  const user = at === -1 ? "" : parts[2].slice(0, at).split(":", 1)[0];
+  return `${parts[1]}${user ? `${user}@` : ""}${parts[2].slice(at + 1)}${parts[3]}`;
+}
+/** The host name ssh's configuration gives `target` (undefined while not known yet, null: none). */
+function sshHostName(target) {
+  const now = Date.now();
+  const known = sshHosts.get(target);
+  if (known && (known.asking || now - known.at < (known.name ? SSH_KEEP_MS : SSH_RETRY_MS))) return known.name;
+  if (!known && sshHosts.size >= 256) sshHosts.clear();
+  const entry = { at: now, name: known?.name, asking: true };
+  sshHosts.set(target, entry);
+  const done = (name) => Object.assign(entry, { at: Date.now(), name, asking: false });
+  try {
+    cp.execFile("ssh", ["-G", target], { timeout: 5000, encoding: "utf8", maxBuffer: 1 << 20 }, (error, stdout) => {
+      const line = error ? undefined : String(stdout).slice(0, 64000).split("\n").find((l) => l.startsWith("hostname "));
+      done(line === undefined ? null : line.slice("hostname ".length).trim().toLowerCase());
+    });
+  } catch {
+    done(null);
+  }
+  return entry.name;
+}
+/** An SSH remote's key by the host its alias names, as T3 0.1.14 keys it (null: none other). */
+function sshResolvedKey(url) {
+  const remote = withoutPassword(url);
+  const m = isSshRemote(remote) ? SSH_REMOTE.exec(remote.trim()) : null;
+  if (!m) return null;
+  const [, scheme, user, host, rest] = m;
+  if (PUBLIC_FORGES.has(host.toLowerCase())) return null;
+  const name = sshHostName(`${user}${host}`);
+  if (!name || !SSH_HOST_NAME.test(name) || IPV4.test(name) || name === host.toLowerCase() || (host.includes(".") && !PUBLIC_FORGES.has(name))) return null;
+  return keyOfRemote(`${scheme}${user}${name}${rest}`);
 }
 // The rows the statuses are read from, a thread each. Not the subagents and side chats that
 // are part of another thread (their requests count for that one): T3's own filter for its
 // list, which also keeps the cost to the threads listed (subagents are most of a database).
-// Forks are threads of their own, listed though T3 nests them. "limited", "waiting" and a goal
-// come from T3's provider tables (provider threads and sessions, their bindings, a turn item's
-// node and order): without them (exact false: an older T3's database, or not T3's) their
-// columns are NULL, and the statuses are read without those rather than not at all.
-function threadRowsSql(exact) {
+// Nor a workflow run's agent steps (T3 lists them in their run). Nor, T3 0.1.14 on, a task
+// another environment delegated here: T3 shows it under the thread it came from wherever it
+// lists that one, which no feed can tell (before, its id kept it out, as any with a colon:
+// threadStatuses). The copy a thread moved to another environment leaves here names the
+// thread it continues as (continuesAs): T3 lists the copy only where it cannot list that one,
+// which the page knows. Forks are threads of their own, listed though T3 nests them.
+// "limited", "waiting" and a goal come from T3's provider tables (provider threads and
+// sessions, their bindings, a turn item's node and order): without them (exact false: an older
+// T3's database, or not T3's) their columns are NULL, and the statuses are read without those
+// rather than not at all. `newer`: T3 0.1.14's rules.
+function threadRowsSql(exact, newer = false) {
   const needs = (sql) => (exact ? sql : "NULL");
   return `SELECT t.thread_id AS id, t.project_id AS project, t.title AS title, t.updated_at AS updated,
         json_extract(t.payload_json, '$.lastVisitedAt') AS visited,
@@ -1136,14 +1432,18 @@ function threadRowsSql(exact) {
         lim.requested_at AS limitAt, json_extract(lim.payload_json, '$.startedAt') AS limitStart, lim.completed_at AS limitDone,
         ${needs(`CASE WHEN lim.run_id IS NOT NULL THEN ${ROOT_FAILURE("lim")} END`)} AS limitFailure,
         ${needs(`CASE WHEN r.status = 'failed' OR lim.run_id IS NOT NULL THEN ${SESSION_ERROR("t")} END`)} AS sessionError,
-        ${needs(BACKGROUND_HOLD("t", "r"))} AS held,
-        ${needs(ACTIVE_GOAL("t"))} AS goal
+        ${needs(BACKGROUND_HOLD("t", "r", newer))} AS held,
+        ${needs(ACTIVE_GOAL("t"))} AS goal,
+        CASE WHEN json_extract(t.payload_json, '$.handoff.state') = 'departed'
+          THEN json_extract(t.payload_json, '$.handoff.environmentId') || ':' || json_extract(t.payload_json, '$.handoff.threadId') END AS continuesAs
       FROM orchestration_v2_projection_threads t
       LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = ${PRESENTED_RUN("t.thread_id")}
       LEFT JOIN orchestration_v2_projection_runs lim ON lim.run_id = ${LAST_EXECUTED_RUN("t.thread_id")} AND lim.status = 'failed'
       WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
         AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
-        AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1`;
+        AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+        AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1${newer ? `
+        AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL` : ""}`;
 }
 let exactRead = true; // whether the last read was threadRowsSql(true) (falling back is logged once)
 function threadStatuses(envId) {
@@ -1151,11 +1451,13 @@ function threadStatuses(envId) {
   try {
     const now = Date.now();
     const time = (iso) => { const t = Date.parse(iso || ""); return Number.isNaN(t) ? null : t; };
+    const newer = isNewerT3(migrationOf(conn));
     // What is rare is read as a set of its own, through T3's indexes for it, and matched to the
     // threads here (asked of every thread, one at a time, it was most of a publish): the runs under
     // way; per thread what T3 itself picks (its server's thread state): one pending request
     // (approvals before questions, the newest first), its newest waiting secret card on a run
-    // under way and its newest waiting link card.
+    // under way and its newest waiting link card (T3 0.1.14 on: that a later completed run has
+    // not moved past, as a message of yours would).
     const first = (sql) => {
       const byThread = new Map();
       for (const row of conn.prepare(sql).all()) if (!byThread.has(row.thread)) byThread.set(row.thread, row);
@@ -1167,15 +1469,21 @@ function threadStatuses(envId) {
     const secrets = first(`SELECT s.thread_id AS thread, max(s.updated_at) AS at FROM orchestration_v2_projection_runs r
         CROSS JOIN orchestration_v2_projection_turn_items s ON s.thread_id = r.thread_id AND s.run_id = r.run_id
       WHERE ${UNDER_WAY("r")} AND s.type = 'secret_request' AND s.status = 'waiting' GROUP BY s.thread_id`);
-    const links = first(`SELECT thread_id AS thread, updated_at || '|' || coalesce(json_extract(payload_json, '$.startedAt'), updated_at) AS link
-      FROM orchestration_v2_projection_turn_items WHERE type = 'link_request' AND status = 'waiting'
-      ORDER BY thread_id, updated_at DESC, turn_item_id DESC`);
-    // Read for those threads only: when you last wrote in one with a link card, and the lineage of
-    // the threads that ask something (and of those they pass it up to). T3 walks up through the
-    // subagents and side chats to the first thread of its own (a fork copies its source's root
-    // id, so the root is not that thread).
+    const linkStart = "coalesce(json_extract(l.payload_json, '$.startedAt'), l.updated_at)";
+    const links = first(`SELECT l.thread_id AS thread, l.updated_at || '|' || ${linkStart} AS link
+      FROM orchestration_v2_projection_turn_items l WHERE l.type = 'link_request' AND l.status = 'waiting'${newer ? `
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs later
+          WHERE later.thread_id = l.thread_id AND later.status = 'completed' AND later.requested_at > ${linkStart}
+            AND NOT ${SILENT_RUN("later")})` : ""}
+      ORDER BY l.thread_id, l.updated_at DESC, l.turn_item_id DESC`);
+    // Read for those threads only: when you last wrote in one with a link card (T3 0.1.14 on: a
+    // scheduled task's prompt is not you writing), and the lineage of the threads that ask
+    // something (and of those they pass it up to). T3 walks up through the subagents and side
+    // chats to the first thread of its own (a fork copies its source's root id, so the root is
+    // not that thread).
     const wrote = conn.prepare(`SELECT m.updated_at AS at FROM orchestration_v2_projection_messages m
-      WHERE m.thread_id = ? AND m.role = 'user' AND json_extract(m.payload_json, '$.createdBy') = 'user' AND NOT ${IDLE_COMPACTION("m")}
+      WHERE m.thread_id = ? AND m.role = 'user' AND json_extract(m.payload_json, '$.createdBy') = 'user'${newer ? " AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL" : ""}
+        AND NOT ${IDLE_COMPACTION("m")}
       ORDER BY m.updated_at DESC LIMIT 1`);
     const lineageOf = conn.prepare(`SELECT json_extract(payload_json, '$.lineage.parentThreadId') AS parent,
         json_extract(payload_json, '$.lineage.relationshipToParent') AS relation,
@@ -1194,7 +1502,8 @@ function threadStatuses(envId) {
       const request = requests.get(id)?.request ?? null;
       const [kind, at] = request ? [request.slice(0, request.indexOf("|")), request.slice(request.indexOf("|") + 1)] : [null, null];
       // A secret or link card only you can answer (a link one until you have written since it
-      // started: a message of yours, not T3's own or another agent's).
+      // started: a message of yours, not T3's own or another agent's; T3 0.1.14 on, also until a
+      // later run completed, which `links` leaves out).
       const linkCard = links.get(id)?.link ?? null;
       const [linkAt, linkStart] = linkCard ? linkCard.split("|") : [null, null];
       const wroteAt = linkAt ? (wrote.get(id)?.at ?? null) : null;
@@ -1245,7 +1554,7 @@ function threadStatuses(envId) {
     // The running ones' work in flight, a part of the exact read (from T3's provider work too).
     let inFlight = new Map();
     try {
-      rows = conn.prepare(threadRowsSql(true)).all();
+      rows = conn.prepare(threadRowsSql(true, newer)).all();
       const flight = conn.prepare(IN_FLIGHT);
       for (const t of rows) {
         const run = active.get(t.id);
@@ -1255,7 +1564,7 @@ function threadStatuses(envId) {
     } catch (e) {
       if (exactRead) log("thread statuses read without limits and background work:", e && e.message);
       exactRead = false;
-      rows = conn.prepare(threadRowsSql(false)).all();
+      rows = conn.prepare(threadRowsSql(false, newer)).all();
       inFlight = new Map();
     }
     const threads = [];
@@ -1318,6 +1627,8 @@ function threadStatuses(envId) {
       // "Goal" is T3's label for "working" alone (not "Setting up", not "Waiting"). Only when it
       // holds, so a feed without goals reads as before.
       if (status === "working" && t.goal === 1) row.goal = true;
+      // T3 0.1.14 on (an older T3 has no moves, and lists such a copy as any thread).
+      if (newer && typeof t.continuesAs === "string" && t.continuesAs) row.continuesAs = t.continuesAs;
       threads.push(row);
       if (t.project) used.add(t.project);
     }
@@ -1325,17 +1636,23 @@ function threadStatuses(envId) {
     const rank = (s) => (s === "idle" ? 1 : 0);
     threads.sort((a, b) => rank(a.status) - rank(b.status) || String(b.at).localeCompare(String(a.at)));
     threads.length = Math.min(threads.length, MAX_THREADS);
-    // Each project's possible sidebar folder keys, the likeliest first: its repository,
-    // its folder on this machine (T3's key for a folder that is no repository), T3's
-    // scratch folder ("No project").
+    // Before T3 0.1.14's rules, the threads t3+ read before: none whose id has a colon (one T3's
+    // server named itself, as for a thread an agent launched: "mcp:<uuid>"), though T3 lists
+    // them. Left out after the cap, as the page left them out.
+    const published = newer ? threads : threads.filter((t) => !String(t.id).includes(":"));
+    // Each project's possible sidebar folder keys, the likeliest first: its repository (T3
+    // 0.1.14 on, by the host an ssh alias names first), its folder on this machine (T3's key
+    // for a folder that is no repository), T3's scratch folder ("No project").
     const projects = {};
     const scratch = path.join(cfg.t3Home, "scratch");
     for (const p of conn.prepare("SELECT project_id AS id, title, workspace_root AS root FROM projection_projects WHERE deleted_at IS NULL").all()) {
       if (!used.has(p.id)) continue;
-      const keys = [repoKey(p.root), envId && `${envId}:${p.root}`, p.root === scratch || p.root.startsWith(scratch + path.sep) ? "\u0000no-project" : null].filter(Boolean);
+      const remote = repoRemote(p.root);
+      const resolved = newer && remote?.url ? sshResolvedKey(remote.url) : null;
+      const keys = [...new Set([resolved, remote?.key, envId && `${envId}:${p.root}`, p.root === scratch || p.root.startsWith(scratch + path.sep) ? "\u0000no-project" : null].filter(Boolean))];
       projects[p.id] = { title: String(p.title || "").replace(/\s+/g, " ").trim().slice(0, 60), keys };
     }
-    return { threads, projects };
+    return { threads: published, projects };
   } finally {
     conn.close();
   }
@@ -1364,13 +1681,23 @@ async function publishHome() {
   const pool = codexPool(lim.codex);
   const at = new Date().toISOString().replace(/\.\d{3}Z$/, "+00:00");
   const history = updateHistory(pool, lim.claude, at);
-  const usage = usageKept(t3.summary, t3.summaryOk);
-  // The transcript folders T3's usage scan reads, for finding a thread's logs (logRoots).
+  const blocked = t3.summaryOk ? usageBlocked(t3.summary) : new Set();
+  const usage = usageKept(t3.summary, t3.summaryOk, blocked);
+  // The transcript folders T3's usage scan reads, for finding a thread's logs (logRoots). A
+  // provider T3 may not read yet keeps the ones listed before.
   if (t3.summaryOk) {
     const homes = { claude: [], codex: [] };
     for (const src of t3.summary.sources || []) {
       const f = src && src.fingerprint;
       if (f && homes[f.provider] && typeof f.resolvedHomePath === "string" && !homes[f.provider].includes(f.resolvedHomePath)) homes[f.provider].push(f.resolvedHomePath);
+    }
+    if (blocked.size) {
+      let before = {};
+      try { before = JSON.parse(fs.readFileSync(HOMES_FILE, "utf8")) || {}; } catch {}
+      for (const [provider, dirs] of Object.entries(homes)) {
+        if (!blocked.has(provider) || !Array.isArray(before[provider])) continue;
+        for (const dir of before[provider]) if (typeof dir === "string" && dir && !dirs.includes(dir)) dirs.push(dir);
+      }
     }
     try { writeAtomic(HOMES_FILE, JSON.stringify(homes)); } catch {}
   }
@@ -1389,6 +1716,8 @@ async function publishHome() {
     claudeSeries: claudeSeries(history),
     aiActivity: usage.activity,
   };
+  // The providers whose usage waits on your answer in T3, for the page to say where to give it.
+  if (blocked.size) data.usageAccess = [...blocked].sort();
   writeAtomic(path.join(feedDir, "t3plus-home.json"), JSON.stringify(data));
   return true;
 }

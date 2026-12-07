@@ -1,4 +1,4 @@
-import { T3_CLASSES, T3_SELECTORS, USAGE_ROUTE } from "./config.js";
+import { T3_SELECTORS, USAGE_ROUTE } from "./config.js";
 import { threadKeyFromPath } from "./sidebar.js";
 
 // Breakage reporting. t3+ hooks into T3's page through the selectors in
@@ -10,6 +10,11 @@ import { threadKeyFromPath } from "./sidebar.js";
 // Usage) and lists the parts of T3's page it needs there. A part counts as
 // missing only after it has been missing for GRACE_MS on such a page, so a page
 // that is still rendering never reports anything.
+//
+// Every part is found by T3's markup, never by its words alone: builds after
+// 2026-11-16 translate T3's labels, and a T3 shown in another language must not
+// read as broken. A hook on English text (an aria-label) is no part here unless a
+// markup alternative stands next to it in its selector (as for the usage chart).
 
 export const GRACE_MS = 5000;
 
@@ -43,7 +48,8 @@ export const HEALTH_CHECKS = Object.freeze([
     id: "thread",
     label: "Glow, glass composer and centering",
     applies: (doc, r) => r.thread,
-    parts: { "conversation pane": T3_SELECTORS.conversationArea, "composer card": T3_SELECTORS.composerSurface, "composer lane": T3_SELECTORS.composerLane, "message list": T3_SELECTORS.messageList },
+    // An empty thread shows no list, only its placeholder.
+    parts: { "conversation pane": T3_SELECTORS.conversationArea, "composer card": T3_SELECTORS.composerSurface, "composer lane": T3_SELECTORS.composerLane, "message list": `${T3_SELECTORS.messageList}, ${T3_SELECTORS.conversationArea}:not(:has(${T3_SELECTORS.timelineRow}))` },
   },
   {
     id: "home",
@@ -53,7 +59,7 @@ export const HEALTH_CHECKS = Object.freeze([
     // is working, and that is not a missing hook. Found without the stack hook, so a
     // renamed stack or centering class is still caught.
     applies: (doc, r) => r.draft && Boolean(doc.querySelector(T3_SELECTORS.overlayHeadline)),
-    parts: { "new-thread composer": `${T3_SELECTORS.composerOverlay}.${T3_CLASSES.centered}`, "composer stack": T3_SELECTORS.composerStack },
+    parts: { "new-thread composer": T3_SELECTORS.heroOverlay, "composer stack": T3_SELECTORS.composerStack },
   },
   {
     id: "details",
@@ -70,7 +76,9 @@ export const HEALTH_CHECKS = Object.freeze([
   {
     id: "usage",
     label: "Dithered Usage chart",
-    applies: (doc, r) => r.usage,
+    // Only while T3 draws a chart with a line on it: its table for screen readers comes with
+    // the chart, with a column for each provider it plots.
+    applies: (doc, r) => r.usage && Boolean(doc.querySelector(T3_SELECTORS.usageChartTable)) && !doc.querySelector(T3_SELECTORS.usageChartNoSeries),
     parts: { "usage chart": T3_SELECTORS.usageChart },
   },
 ]);

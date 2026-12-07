@@ -302,9 +302,11 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
 }
 
 /* Two lines on every bot row: T3's fixed card height is released so a bot
-   with a branch line is exactly as tall as one without. */
+   with a branch line is exactly as tall as one without. Newer builds hold a card
+   with a growing title at a min-height instead: released too. */
 [data-t3plus-bot-body] {
   height: auto !important;
+  min-height: 0 !important;
   padding-left: 3rem !important;
 }
 
@@ -365,6 +367,9 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
      show the preview from the attribute. T3's sr-only title is untouched. */
   display: block !important;
   min-width: 0;
+  /* Newer builds hold a title to its text's width when a spacer shares its line. The
+     spacer is hidden here, so the message fills the line and T3's time stays at its end. */
+  max-width: none;
   flex: 1 1 auto !important;
   overflow: hidden;
   font-size: 0 !important;
@@ -381,6 +386,51 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
   font-size: 0.8125rem;
   font-weight: 400;
   line-height: 1.25rem;
+}
+
+/* A title on T3's bottom line (newer builds let rows be arranged) sits as far below
+   the top line as one on the middle line, so the row is as tall as any other bot row. */
+[data-t3plus-bot-body] > [data-t3plus-bot-title-line]:not([data-t3plus-bot-top]) {
+  margin-top: var(--spacing, 0.25rem);
+}
+/* A title that wraps keeps two lines' room where rows keep one height (newer builds, h-10):
+   the bot's latest message is one line, as tall as T3's own title line (h-5). */
+[data-t3plus-bot-body] > [data-t3plus-bot-title-line]:not([data-t3plus-bot-top]).h-10 {
+  height: 1.25rem !important;
+}
+/* Newer builds hold the title's line at a height of their own: with no message to show (and
+   no time beside it), it folds away, as on older builds. */
+[data-t3plus-bot-body] > [data-t3plus-bot-title-line]:not([data-t3plus-bot-top]):has(> [data-t3plus-bot-title=""]):not(:has([data-t3plus-bot-time])) {
+  height: auto !important;
+  min-height: 0 !important;
+}
+
+/* T3's time where a layout puts it among a line's items (newer builds), and on the top
+   line the part of it that shows the time alone (bots.js): at its own width, so a long
+   name or message gives way to it rather than the time to them. */
+[data-t3plus-bot-time] {
+  flex: none;
+}
+
+/* T3's time on a line that is neither the top nor the title's (newer builds; the status
+   slot is empty then): that line shows the time alone (bots.js), beside the name, where
+   the slot shows it by default. The lines under the top one take the whole width, as
+   before. A title on the top line keeps to the name's column. */
+[data-t3plus-bot-body]:has(> [data-t3plus-bot-time-line]) {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 0.5rem;
+}
+[data-t3plus-bot-body] > [data-t3plus-bot-time-line] {
+  grid-area: 1 / 2;
+  height: 1.25rem;
+  /* Its top margin goes, not its right one: T3's -mr-0.75 evens out the line's
+     pr-0.75, so the time ends where the slot's does. */
+  margin-block: 0 !important;
+}
+[data-t3plus-bot-body]:has(> [data-t3plus-bot-time-line]) > [data-t3plus-bot-title-line]:not([data-t3plus-bot-top]),
+[data-t3plus-bot-body]:has(> [data-t3plus-bot-time-line]) > .t3plus-bot-subs {
+  grid-column: 1 / -1;
 }
 
 /* Project-grouped rows (no card body): the row is the body and its one line
@@ -402,6 +452,33 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
 }
 [data-t3plus-bot-body="slim"] > [data-t3plus-bot-top] > [data-t3plus-bot-title] {
   grid-area: 2 / 1 / 3 / 3;
+}
+
+/* A title on the top line (newer builds let rows be arranged): that line becomes
+   the two lines, as a slim row's does. The name and T3's status on top, the latest
+   message on the title's part of the line below. They sit as far apart as T3's own
+   top and title lines, so the row is as tall as any other bot row. */
+[data-t3plus-bot-top][data-t3plus-bot-title-line] {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: 1.25rem 1.25rem;
+  gap: 0.25rem 0.5rem;
+  align-items: center;
+  height: auto !important;
+}
+[data-t3plus-bot-top][data-t3plus-bot-title-line]::before {
+  grid-area: 1 / 1;
+}
+[data-t3plus-bot-top][data-t3plus-bot-title-line] > [data-t3plus-bot-status] {
+  grid-area: 1 / 2;
+}
+[data-t3plus-bot-top][data-t3plus-bot-title-line] > :not([data-t3plus-bot-hide], [data-t3plus-bot-status]) {
+  grid-area: 2 / 1 / 3 / 3;
+}
+/* With no message to show (and no time beside it), the message's row folds away, as a title
+   line of its own does: the row is as tall as any other bot row with no message. */
+[data-t3plus-bot-top][data-t3plus-bot-title-line]:has([data-t3plus-bot-title=""]):not(:has([data-t3plus-bot-time])) {
+  grid-template-rows: 1.25rem 0;
 }
 
 /* Line 3, only while a bot runs subagents: a small still face for each. */
@@ -547,6 +624,10 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
    spinner etc.) is hidden on bot rows, since the face already plays that part.
    Hover buttons in the slot (Settle, Snooze) keep their icons. */
 [data-t3plus-bot-status] svg:not(button svg) {
+  display: none !important;
+}
+/* The same where an arranged row shows its time and status (newer builds). */
+[data-t3plus-bot-time] svg:not(button svg) {
   display: none !important;
 }
 
@@ -745,7 +826,7 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
 /* Focus ring shared by all controls. */
 .t3plus-section :is(button, input):focus-visible,
 .t3plus-segment:has(input:focus-visible) {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 2px;
 }
 
@@ -860,11 +941,11 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
 }
 
 .t3plus-button:hover:not(:disabled) {
-  background: var(--accent);
+  background: var(--contrast-accent, var(--accent));
 }
 
 .t3plus-button[aria-pressed="true"] {
-  background: var(--accent);
+  background: var(--contrast-accent, var(--accent));
   border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
 }
 
@@ -994,7 +1075,7 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
 }
 
 .t3plus-preview-bot.is-active {
-  background: var(--sidebar-row-active, color-mix(in srgb, var(--foreground) 8%, transparent));
+  background: var(--contrast-sidebar-row-active, var(--sidebar-row-active, color-mix(in srgb, var(--foreground) 8%, transparent)));
 }
 
 .t3plus-preview-avatar {
@@ -1225,7 +1306,7 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
   outline: none;
 }
 .t3plus-bots-search:focus-visible {
-  border-color: var(--ring, var(--primary));
+  border-color: var(--contrast-ring, var(--ring, var(--primary)));
 }
 .t3plus-bots {
   flex: 1;
@@ -1401,7 +1482,7 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
 }
 
 .t3plus-swatch:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 
@@ -1455,13 +1536,19 @@ html[data-t3plus-backdrop] [data-workspace-area="conversation"] > .bg-background
 /* With the home widgets on, the hero is laid out top-down: app.js measures the
    headline, composer and widgets and sets the overlay's padding-top so the whole block
    sits centered (slightly low) in the pane. T3's headline still hangs above
-   the composer stack. [class~=] rather than .items-center: a class in the last compound
-   decides which elements a data-t3plus-widgets toggle restyles, and Tailwind's items-center
-   is on hundreds of them. */
-html[data-t3plus-widgets] [data-chat-composer-overlay="true"][data-t3plus-hero][class~="items-center"] {
+   the composer stack. T3's hero overlay is items-center up to the 2026-11-16 builds and
+   inset-0 on all of them (config.js heroOverlay). [class~=] rather than .items-center: a
+   class in the last compound decides which elements a data-t3plus-widgets toggle restyles,
+   and Tailwind's items-center is on hundreds of them. */
+html[data-t3plus-widgets] [data-chat-composer-overlay="true"][data-t3plus-hero]:is([class~="items-center"], [class~="inset-0"]) {
   align-items: flex-start !important;
   /* app.js sets the measured value inline. */
   padding-top: clamp(7rem, 18vh, 11rem);
+}
+/* Later builds center the composer with a spacer before it (a ::before with a flex-basis)
+   in a column: with t3+'s padding it would push the composer down again. */
+html[data-t3plus-widgets] [data-chat-composer-overlay="true"][data-t3plus-hero]:is([class~="items-center"], [class~="inset-0"])::before {
+  display: none !important;
 }
 
 /* ---------- Home widgets ---------- */
@@ -2001,7 +2088,7 @@ html[data-t3plus-glass] [data-thread-details-card] {
 /* The charts are Tab stops (arrow keys step through their days, homeWidgets.js). */
 .t3plus-w-plot:focus-visible,
 .t3plus-w-heat:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 2px;
 }
 
@@ -2030,10 +2117,12 @@ html[data-t3plus-settings] [data-settings-section][data-active="true"]:not([data
 html[data-t3plus-settings] [data-settings-section][data-active="true"]:not([data-t3plus-owned]):not(:hover) > svg {
   color: var(--sidebar-icon-color) !important;
 }
-html[data-t3plus-settings] nav[aria-label="Settings breadcrumb"] li[aria-current="page"] {
+/* The Settings breadcrumb by its label, or in any language as the first thing in the
+   Settings header (config.js settingsBreadcrumb). */
+html[data-t3plus-settings] :is(nav[aria-label="Settings breadcrumb"], [data-workspace-area="settings"] > header > nav) li[aria-current="page"] {
   font-size: 0 !important;
 }
-html[data-t3plus-settings] nav[aria-label="Settings breadcrumb"] li[aria-current="page"]::after {
+html[data-t3plus-settings] :is(nav[aria-label="Settings breadcrumb"], [data-workspace-area="settings"] > header > nav) li[aria-current="page"]::after {
   content: "t3+";
   font-size: 0.875rem;
 }
@@ -2041,8 +2130,9 @@ html[data-t3plus-settings] #t3plus-appearance {
   margin-top: 0;
 }
 /* The header's page actions (General's "Restore device defaults") act on the
-   T3 page underneath, not on t3+: hidden while t3+ is shown. Close stays. */
-[data-t3plus-settings-hide="actions"] > :not([aria-label="Close"]) {
+   T3 page underneath, not on t3+: hidden while t3+ is shown. Close stays: by its
+   label, or in any language as the last action (T3 translates the label). */
+[data-t3plus-settings-hide="actions"] > :not([aria-label="Close"]):not(:last-child) {
   display: none !important;
 }
 
@@ -2244,7 +2334,7 @@ html[data-t3plus-settings] #t3plus-appearance {
 }
 .t3plus-update-toast-open:focus-visible,
 .t3plus-update-toast-close:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2296,17 +2386,19 @@ html[data-t3plus-glass] [data-thread-details-card] {
    check, it lingered a frame (or a throttled 200 ms) on the thread the first message
    opened, which T3 had measured with the room zeroed: the composer and the messages
    jumped sideways together. And it reached every other chat canvas (a side chat). */
-html[data-t3plus-widgets] [data-chat-canvas]:has(> [data-chat-composer-overlay="true"][class~="items-center"]) {
+html[data-t3plus-widgets] [data-chat-canvas]:has(> [data-chat-composer-overlay="true"]:is([class~="items-center"], [class~="inset-0"])) {
   --chat-lane-inset-start: 0px !important;
   --chat-lane-inset-end: 0px !important;
 }
-html[data-t3plus-widgets] [data-chat-canvas]:has(> [data-chat-composer-overlay="true"][class~="items-center"]) > aside[data-thread-details-panel="inline"] {
+html[data-t3plus-widgets] [data-chat-canvas]:has(> [data-chat-composer-overlay="true"]:is([class~="items-center"], [class~="inset-0"])) > aside[data-thread-details-panel="inline"] {
   display: none !important;
 }
 
 /* On the new-thread page the widgets under the composer already show both
-   pools, so the thread details leave usage limits out. */
-html[data-t3plus-home] [data-thread-details-card] section[aria-label="Usage limits"] {
+   pools, so the thread details leave usage limits out. By its label, or in any
+   language by its hidden heading (config.js threadDetailsUsage). */
+html[data-t3plus-home] [data-thread-details-card] section[aria-label="Usage limits"],
+html[data-t3plus-home] [data-thread-details-card] section:has(> div > #thread-details-usage-heading) {
   display: none !important;
 }
 /* The details card is 280 px wide: a smaller number and one tight line. */
@@ -2403,7 +2495,7 @@ html[data-t3plus-demo] img[data-t3plus-demo-badge] {
   background: var(--t3plus-profile-color, var(--foreground));
 }
 .t3plus-profile-dot:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 /* "+": faint until the pointer is near; in full while a folder is dragged (a drop target then). */
@@ -2606,10 +2698,10 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
   outline: none;
 }
 .t3plus-profile-editor input:focus {
-  border-color: var(--ring, var(--primary));
+  border-color: var(--contrast-ring, var(--ring, var(--primary)));
 }
 .t3plus-profile-editor input::selection {
-  background: color-mix(in srgb, var(--ring, var(--primary)) 40%, transparent);
+  background: color-mix(in srgb, var(--contrast-ring, var(--ring, var(--primary))) 40%, transparent);
 }
 .t3plus-profile-delete {
   display: grid;
@@ -2633,7 +2725,7 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
   color: var(--destructive-foreground, var(--destructive, #ef4444));
 }
 .t3plus-profile-delete:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: -2px;
 }
 .t3plus-profile-delete:disabled {
@@ -2708,7 +2800,7 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
 }
 .t3plus-profile-icon-pick:focus-visible,
 .t3plus-profile-tab:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: -2px;
 }
 .t3plus-profile-tabs {
@@ -2763,7 +2855,7 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
   box-shadow: 0 0 0 1.5px var(--t3plus-profile-color, var(--foreground));
 }
 .t3plus-profile-editor .t3plus-profile-swatch:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 
@@ -2943,11 +3035,11 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
   cursor: pointer;
 }
 .t3plus-whatsnew-close:hover {
-  background: var(--accent, var(--muted));
+  background: var(--contrast-accent, var(--accent, var(--muted)));
   color: var(--foreground);
 }
 .t3plus-whatsnew-close:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 
@@ -2998,7 +3090,7 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
 .t3plus-pp-icon:focus-visible,
 .t3plus-pp-swatch:focus-visible,
 .t3plus-pp-custom:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 2px;
 }
 
@@ -3303,7 +3395,7 @@ html[data-t3plus-bubble] .t3plus-preview-user {
   display: none;
 }
 .t3plus-scope-pick:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 /* The open menu has the keyboard focus: shown on the option it is on, not as a heavy
@@ -3312,11 +3404,11 @@ html[data-t3plus-bubble] .t3plus-preview-user {
   outline: none;
 }
 .t3plus-scope-menu:focus-visible > .t3plus-scope-option[data-active] {
-  box-shadow: inset 0 0 0 2px var(--ring, var(--primary));
+  box-shadow: inset 0 0 0 2px var(--contrast-ring, var(--ring, var(--primary)));
 }
 /* No option active (the menu redrawn while open): the popup keeps the ring. */
 .t3plus-scope-menu:focus-visible:not(:has(> [data-active])) {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 .t3plus-scope-text {
@@ -3433,7 +3525,7 @@ html[data-t3plus-bubble] .t3plus-preview-user {
   color: var(--foreground);
 }
 .t3plus-row-reset:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 .t3plus-row-scope {
@@ -3515,7 +3607,7 @@ html:not(.dark) .t3plus-status-row[aria-current="page"] {
   cursor: pointer;
 }
 .t3plus-status-head:hover {
-  background: var(--sidebar-row-hover, color-mix(in srgb, var(--foreground) 6%, transparent));
+  background: var(--contrast-sidebar-row-hover, var(--sidebar-row-hover, color-mix(in srgb, var(--foreground) 6%, transparent)));
   color: var(--foreground);
 }
 .t3plus-status-head > svg {
@@ -3568,16 +3660,16 @@ html:not(.dark) .t3plus-status-row[aria-current="page"] {
 }
 .t3plus-status-row:hover,
 .t3plus-status-row:focus-visible {
-  background: var(--sidebar-row-hover, color-mix(in srgb, var(--foreground) 6%, transparent));
+  background: var(--contrast-sidebar-row-hover, var(--sidebar-row-hover, color-mix(in srgb, var(--foreground) 6%, transparent)));
   color: var(--foreground);
 }
 .t3plus-status-row[aria-current="page"] {
-  background: var(--sidebar-row-active, color-mix(in srgb, var(--foreground) 9%, transparent));
+  background: var(--contrast-sidebar-row-active, var(--sidebar-row-active, color-mix(in srgb, var(--foreground) 9%, transparent)));
   color: var(--foreground);
 }
 .t3plus-status-row:focus-visible,
 .t3plus-status-head:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: -2px;
 }
 .t3plus-status-face {
@@ -3676,7 +3768,7 @@ html:not(.dark) .t3plus-status-row[aria-current="page"] {
   height: 0.875rem;
 }
 .t3plus-status-toggle:hover {
-  background: var(--sidebar-row-hover, color-mix(in srgb, var(--foreground) 8%, transparent));
+  background: var(--contrast-sidebar-row-hover, var(--sidebar-row-hover, color-mix(in srgb, var(--foreground) 8%, transparent)));
   color: var(--foreground);
 }
 .t3plus-status-toggle[aria-pressed="true"] {
@@ -3684,7 +3776,7 @@ html:not(.dark) .t3plus-status-row[aria-current="page"] {
   color: var(--foreground);
 }
 .t3plus-status-toggle:focus-visible {
-  outline: 2px solid var(--ring, var(--primary));
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
   outline-offset: 1px;
 }
 .t3plus-profiles > .t3plus-status-toggle {
@@ -3919,7 +4011,7 @@ html:not(.dark) .t3plus-segmented,
 html:not(.dark) .t3plus-output,
 html:not(.dark) .t3plus-badge {
   /* T3's pale hover surface (--accent), half way to the page: the palette's own tint. */
-  background: color-mix(in oklab, var(--accent, var(--muted)) 55%, var(--background));
+  background: color-mix(in oklab, var(--contrast-accent, var(--accent, var(--muted))) 55%, var(--background));
 }
 html:not(.dark) .t3plus-preview-user {
   border-color: transparent;

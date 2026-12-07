@@ -1,14 +1,20 @@
 #!/usr/bin/env node
 // t3+ inside the T3 Code desktop app.
-//   node ~/.t3plus/t3plus.mjs on       inject into the running app (repeat after each app launch)
-//   node ~/.t3plus/t3plus.mjs off      remove it and reload the app window
-//   node ~/.t3plus/t3plus.mjs status   show windows and the loader's log
-// It briefly opens Node's inspector on 127.0.0.1:9229 in the app's main process and closes it again.
-import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+//   node ~/.t3plus/t3plus.mjs on        inject into the running app (autostart does this at each launch)
+//   node ~/.t3plus/t3plus.mjs off       remove it and reload the app window
+//   node ~/.t3plus/t3plus.mjs status    show windows and the loader's log
+//   node ~/.t3plus/t3plus.mjs relaunch  restart T3 Code with its DevTools port on (newer T3 builds need it)
+//   node ~/.t3plus/t3plus.mjs launch    open T3 Code, with its DevTools port on where the build needs it
+// Two ways in, by T3 build. Older builds: it briefly opens Node's inspector on 127.0.0.1:9229 in
+// the app's main process and closes it again. Newer builds turned that off (Electron's
+// EnableNodeCliInspectArguments fuse): there T3 runs with Chromium's DevTools port on 127.0.0.1,
+// and a process of t3+'s own (inject/cdp-host.mjs) loads t3+ into the app's page through it.
+import { execFileSync, spawn } from "node:child_process";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { appProcesses, findDevtools, inspectorAllowed, isHost, launchWithDevtools, relaunchWithDevtools } from "./inject/app.mjs";
 
 const HOME = join(homedir(), ".t3plus");
 // Where SIGUSR1 opens T3's inspector: Node's default port (another one only for the tests' stand-in app).
@@ -35,15 +41,16 @@ export const CLOSE_INSPECTOR = "(() => { clearTimeout(globalThis.__t3plusInspect
 export const deadMansSwitch = (ms) =>
   `(() => { const i = require('inspector'); clearTimeout(globalThis.__t3plusInspectorTimer); globalThis.__t3plusInspectorTimer = setTimeout(() => { try { i.close(); } catch {} }, ${Math.max(0, Math.floor(ms))}); return 0; })()`;
 
-function mainPid() {
-  // This user's processes only: with fast user switching another user's T3 is not ours.
-  const rows = execFileSync("ps", ["-U", String(process.getuid()), "-o", "pid=,ppid=,comm="], { encoding: "utf8" }).split("\n");
-  // Not this script or the autostart that ran it: both may run on the app's own binary (ELECTRON_RUN_AS_NODE).
-  const self = new Set([process.pid, process.ppid]);
-  const hits = rows.map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter((m) => m && !self.has(Number(m[1])) && /\/T3 Code[^/]*\.app\/Contents\/MacOS\/T3 Code[^/]*$/.test(m[3]) && m[2] === "1");
-  if (hits.length !== 1) throw new Error(`expected one running T3 Code app, found ${hits.length}`);
-  return Number(hits[0][1]);
+/**
+ * The running app: this user's, launched by launchd, its binary run as the app. Not T3's own
+ * server, `t3` command or background service, which run that binary as Node (inject/app.mjs).
+ */
+function theApp() {
+  const apps = appProcesses();
+  if (apps.length !== 1) throw new Error(`expected one running T3 Code app, found ${apps.length}`);
+  return apps[0];
 }
+const mainPid = () => theApp().pid;
 /**
  * The inspector's targets on the port: null when nothing is there, [] when what is there gives
  * no inspector's list (it never answers, or answers something else). Either way at once: a
@@ -111,7 +118,10 @@ async function connect() {
   // Checked before T3's inspector is opened: without WebSocket (Node before 22) it
   // could be opened but never used, nor closed again.
   if (typeof WebSocket !== "function" || typeof fetch !== "function") throw new Error(`t3+ needs Node 22 or newer (this is ${process.version})`);
-  const pid = mainPid();
+  const app = theApp();
+  const pid = app.pid;
+  // Only to a build whose fuses say it opens the inspector: on any other SIGUSR1 may be unhandled, and end the app.
+  if (inspectorAllowed(app.bundle) !== true) throw new Error("this T3 build does not open Node's inspector");
   let list = await targets();
   if (list && !isT3(list, pid)) throw new Error(`port ${PORT} belongs to another process (${owner(list)}), not T3 Code (pid ${pid})`);
   if (!list) {
@@ -177,7 +187,7 @@ function shutdown(code) {
 }
 
 const LIST = `JSON.stringify(require("electron").webContents.getAllWebContents().map((w) => ({ id: w.id, type: w.getType(), url: w.getURL().slice(0, 80) })))`;
-const COMMANDS = new Set(["on", "off", "status", "eval", "page"]);
+const COMMANDS = new Set(["on", "off", "status", "eval", "page", "relaunch", "launch"]);
 async function run(cmd, args) {
   if (cmd === "eval") console.log(await c.evaluate(args[0]));
   else if (cmd === "page") {
@@ -212,9 +222,185 @@ async function run(cmd, args) {
     if (/:error\b/.test(String(result))) throw new Error(`could not load: ${result}`);
   }
 }
+// --- Newer T3 builds: over Chromium's DevTools ---------------------------------------------
+const HOST_SCRIPT = join(HOME, "inject", "cdp-host.mjs");
+const HOST_FILE = join(HOME, "state", "cdp-host.json");
+const readHost = () => { try { return JSON.parse(readFileSync(HOST_FILE, "utf8")); } catch { return null; } };
+/** The host loading t3+ into this app launch, if one is running (its pid may name another process by now). */
+const runningHost = (appPid) => { const h = readHost(); return h && h.appPid === appPid && isHost(h.pid) ? h : null; };
+/** Waits for the host file to satisfy `check`; the file then, or null. */
+async function waitForHost(check, ms) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const h = readHost();
+    if (h && check(h)) return h;
+    if (Date.now() > until) return null;
+    await sleep(200);
+  }
+}
+// node:sqlite without a flag: Node 22.13+ or 23.4+ (by version: loading it here would print
+// Node's "experimental" warning on every run of this script).
+const hasSqlite = (v = process.versions.node) => { const [a, b] = v.split(".").map(Number); return a > 23 || (a === 23 && b >= 4) || (a === 22 && b >= 13); };
+/** What `on` prints: the host's answer for each app page ("1:injected"); throws when none loaded. */
+function report(result) {
+  console.log("app origin: devtools ->", result);
+  // A page that could not be loaded is a failure (autostart reads stderr for the reason).
+  if (/:error\b/.test(result) || !/injected/.test(result)) throw new Error(`could not load: ${result}`);
+}
+const lineAfter = (h, word, since) => [...(h?.log ?? [])].reverse().find((l) => l.slice(0, 24) >= since && l.includes(` ${word}: `)) ?? null;
+const answer = (line, word) => line.slice(line.indexOf(` ${word}: `) + word.length + 3);
+async function hostOn(app, devtools) {
+  const since = new Date().toISOString();
+  const host = runningHost(app.pid);
+  if (host) {
+    // A new host loads every file anew (its own code, hub.js, the feeds, t3+'s version), as
+    // main-loader.js does on older builds. The running one ends and leaves t3+ in the page,
+    // where the new one replaces it (no reload).
+    try { process.kill(host.pid, "SIGTERM"); } catch {} // it may have ended just now
+    const until = Date.now() + 10_000;
+    while (isHost(host.pid) && Date.now() < until) await sleep(200);
+    if (isHost(host.pid)) throw new Error("the running t3+ host did not end");
+  }
+  // Its own process, outside the launch agent's group (launchd ends a job's group with it) and
+  // this script's: it lives as long as this T3 launch does.
+  mkdirSync(join(HOME, "state"), { recursive: true });
+  const outFile = join(HOME, "state", "cdp-host.out");
+  const out = openSync(outFile, "a");
+  // t3+'s data feeds run in the host and read T3's database with node:sqlite, which Node has
+  // without a flag from 22.13 on. An older Node: T3's own runtime instead (its app runs as Node).
+  const own = hasSqlite() ? { runtime: process.execPath, env: process.env } : { runtime: app.binary, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } };
+  const child = spawn(own.runtime, [HOST_SCRIPT, "--pid", String(app.pid), "--port", String(devtools.port)], { detached: true, stdio: ["ignore", out, out], env: own.env });
+  closeSync(out);
+  child.unref();
+  // This launch's host: the one started here, or one an `on` run at the same time (autostart's,
+  // say) started in its place after this one began. That one's answer counts then.
+  const ours = (h) => h.appPid === app.pid && Number.isInteger(h.pid) && (h.pid === child.pid || String(h.startedAt ?? "") >= since);
+  const started = await waitForHost((h) => ours(h) && lineAfter(h, "start", since), 40_000);
+  if (!started) {
+    const other = runningHost(app.pid);
+    if (other && other.pid !== child.pid) return report(`${other.injected?.length ? other.injected.map((id) => `${id}:injected`).join(", ") : "loading"} (by the host already running)`);
+    let why = "";
+    try { why = readFileSync(outFile, "utf8").trim().split("\n").pop(); } catch {}
+    throw new Error(`the t3+ host did not start${why ? ` (${why})` : ""}`);
+  }
+  const result = answer(lineAfter(started, "start", since), "start");
+  if (!/no app page yet/.test(result)) return report(result);
+  // T3's window is still opening (just after a restart): the host loads t3+ once its page is there.
+  const loaded = await waitForHost((h) => ours(h) && h.injected?.length, 30_000);
+  return report(loaded ? loaded.injected.map((id) => `${id}:injected`).join(", ") : "no app page yet");
+}
+
+/** Runs `fn(page)` with a session on the app's page (eval, page, off without a host). */
+async function withAppPage(devtools, fn) {
+  const { connectCdp, appOriginOf } = await import("./inject/cdp-host.mjs");
+  const cdp = await connectCdp(devtools.ws);
+  try {
+    const { targetInfos = [] } = await cdp.send("Target.getTargets");
+    const target = targetInfos.find((t) => t.type === "page" && appOriginOf(t.url));
+    if (!target) throw new Error(`no app window found: ${JSON.stringify(targetInfos.map((t) => ({ type: t.type, url: t.url.slice(0, 80) })))}`);
+    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+    const evaluate = async (expression) => {
+      const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+      return r.result?.value;
+    };
+    const shot = async (file) => { const { data } = await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId); writeFileSync(file, Buffer.from(data, "base64")); };
+    return await fn({ cdp, sessionId, evaluate, shot, target });
+  } finally {
+    cdp.close();
+  }
+}
+
+async function viaDevtools(app, cmd, args) {
+  if (cmd === "relaunch") {
+    if (await findDevtools(app.pid)) { console.log("T3 Code already runs with its DevTools port"); return; }
+    const port = await relaunchWithDevtools(app);
+    console.log(`restarted T3 Code with its DevTools port on 127.0.0.1:${port}; t3+ loads once it is up`);
+    // Loaded from here too, autostart or not: once the new launch's DevTools answer.
+    let next = null;
+    let devtools = null;
+    const until = Date.now() + 90_000;
+    while (Date.now() < until && !devtools) {
+      await sleep(1000);
+      next = appProcesses().find((a) => a.pid !== app.pid) ?? null;
+      if (next) devtools = await findDevtools(next.pid);
+    }
+    if (!devtools) throw new Error("T3 Code did not come back with its DevTools port");
+    return hostOn(next, devtools);
+  }
+  const devtools = await findDevtools(app.pid);
+  if (!devtools) throw new Error("T3 Code is running without its DevTools port, which this T3 build needs for t3+. Run: node ~/.t3plus/t3plus.mjs relaunch");
+  if (cmd === "on") return hostOn(app, devtools);
+  if (cmd === "off") {
+    const host = runningHost(app.pid);
+    if (host) {
+      process.kill(host.pid, "SIGUSR2");
+      const until = Date.now() + 15_000;
+      while (isHost(host.pid) && Date.now() < until) await sleep(200);
+      console.log(isHost(host.pid) ? "the t3+ host did not end" : "disposed");
+      return;
+    }
+    const { REMOVE } = await import("./inject/cdp-host.mjs");
+    await withAppPage(devtools, async ({ cdp, sessionId, evaluate }) => {
+      await evaluate(REMOVE);
+      await cdp.send("Page.reload", {}, sessionId);
+    });
+    console.log("disposed");
+    return;
+  }
+  if (cmd === "status") {
+    await withAppPage(devtools, async ({ cdp }) => {
+      const { targetInfos = [] } = await cdp.send("Target.getTargets");
+      console.log("windows:", JSON.stringify(targetInfos.filter((t) => t.type === "page").map((t) => ({ id: t.targetId.slice(0, 8), type: t.type, url: t.url.slice(0, 80) }))));
+    }).catch((e) => console.log("windows:", e.message));
+    const host = runningHost(app.pid);
+    console.log("loader:", host ? JSON.stringify({ via: `devtools 127.0.0.1:${devtools.port}`, host: host.pid, injected: host.injected, log: host.log }) : "not loaded (no t3+ host for this launch)");
+    return;
+  }
+  if (cmd === "eval") { console.log(await withAppPage(devtools, ({ evaluate }) => evaluate(args[0]))); return; }
+  if (cmd === "page") {
+    // dev: run a file's code as an async function body in the app page; optional screenshot afterwards
+    const body = readFileSync(args[0], "utf8");
+    const shotFile = args[1] ?? "";
+    const wait = Number(args[2] ?? 0);
+    console.log(await withAppPage(devtools, async ({ evaluate, shot }) => {
+      const r = await evaluate(`(async () => { ${body}\n })()`);
+      if (wait) await sleep(wait);
+      if (shotFile) await shot(shotFile);
+      return typeof r === "string" ? r : JSON.stringify(r);
+    }));
+  }
+}
+
 async function main([cmd = "status", ...args]) {
   // Before anything opens T3's inspector: a mistyped command does not open it for nothing.
-  if (!COMMANDS.has(cmd)) throw new Error(`unknown command ${cmd} (on, off or status)`);
+  if (!COMMANDS.has(cmd)) throw new Error(`unknown command ${cmd} (on, off, status, relaunch or launch)`);
+  if (cmd === "launch") {
+    if (appProcesses().length) throw new Error("T3 Code is already running (relaunch restarts it)");
+    // The channels autostart.sh looks for, in /Applications, then in ~/Applications.
+    const names = ["T3 Code (Nightly).app", "T3 Code (Beta).app", "T3 Code.app"];
+    const bundle = [...names.map((n) => join("/Applications", n)), ...names.map((n) => join(homedir(), "Applications", n))]
+      .find((b) => { try { execFileSync("test", ["-d", b]); return true; } catch { return false; } });
+    if (!bundle) throw new Error("T3 Code was not found in /Applications or ~/Applications");
+    if (inspectorAllowed(bundle) === true) {
+      // This version lets t3+ in through its inspector: it needs no DevTools port.
+      execFileSync("open", ["-a", bundle], { stdio: "ignore", timeout: 15_000 });
+      console.log("opened T3 Code (this version needs no DevTools port)");
+      return;
+    }
+    console.log(`opened T3 Code with its DevTools port on 127.0.0.1:${await launchWithDevtools(bundle)}`);
+    return;
+  }
+  const app = theApp();
+  const inspector = inspectorAllowed(app.bundle);
+  // Only a build whose fuses say so gets SIGUSR1: on any other it may end the app. Newer builds
+  // (fuse off) always go through DevTools, and so does one whose fuses t3+ cannot read, once it
+  // has its DevTools port.
+  if (inspector !== true) {
+    if (inspector === false || cmd === "relaunch" || (await findDevtools(app.pid))) return viaDevtools(app, cmd, args);
+    throw new Error("could not read this T3 build's fuses, so t3+ did not open its inspector. Run: node ~/.t3plus/t3plus.mjs relaunch");
+  }
+  if (cmd === "relaunch") { console.log("not needed: this T3 build opens Node's inspector, which t3+ uses"); return; }
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => shutdown(1));
   setTimeout(() => { console.error("t3+: gave up after 45 s"); shutdown(1); }, GIVE_UP_MS).unref();
   try {

@@ -14,7 +14,7 @@ import {
   T3PLUS,
 } from "./config.js";
 import { subscribeKey } from "./settings.js";
-import { BOT_STATUS, isRowStatusWord, rowStatus, rowStatusWord } from "./statusView.js";
+import { BOT_STATUS, readRowStatus, rowStatus, rowStatusWord, STATUS_WORDS } from "./statusView.js";
 import { setSprite } from "./spriteClock.js";
 import { setAttr, setVar } from "./dom.js";
 
@@ -35,18 +35,20 @@ export function parseBotTitle(title, marker = DEFAULT_BOT_MARKER) {
   return null;
 }
 
-// T3's row aria-label is "<title>, <status label>, <project>"; its status word is read by
-// statusView.js (rowStatusWord), and a face's status follows the view's (BOT_STATUS: a
-// usage limit, a snoozed thread that woke and a question all want you).
+// T3's row aria-label is "<title>, <status label>, <project>"; its status is read by
+// statusView.js (readRowStatus: the word, else the row's status icon), and a face's status
+// follows the view's (BOT_STATUS: a usage limit, a snoozed thread that woke and a question
+// all want you).
 
 /** working | waiting | attention | failed | done | idle, from the row's aria-label. */
 export const parseRowStatus = (ariaLabel, title) => BOT_STATUS[rowStatus(ariaLabel, title)];
 
-/** The project named at the end of a row's aria-label ("<title>, <status>, <project>"), or "". */
+/** The project named at the end of a row's aria-label ("<title>, <status>, <project>"), or "".
+ *  A status word t3+ does not know (T3 in another language) stays in front of it. */
 export function parseRowProject(ariaLabel, title) {
   if (typeof ariaLabel !== "string" || !title || !ariaLabel.startsWith(`${title}, `)) return "";
   const parts = ariaLabel.slice(title.length + 2).split(", ");
-  if (isRowStatusWord(parts[0])) parts.shift();
+  if (rowStatusWord(ariaLabel, title)) parts.shift();
   return parts.join(", ");
 }
 
@@ -59,8 +61,11 @@ export function isTopLevelThread(thread) {
   return !parent || parent.startsWith(SIDEBAR_ROW_PREFIX.folder) || parent.startsWith(SIDEBAR_ROW_PREFIX.shelf);
 }
 
-/** Bots in a sidebar scan, with status and visible child count. */
-export function classifyBots(scan, marker, manual = {}, byDefault = false) {
+/**
+ * Bots in a sidebar scan, with status and visible child count. `folderTitle(folderKey)`: the
+ * name of a folder in the scan ("" for none), read only for a row whose status it tells.
+ */
+export function classifyBots(scan, marker, manual = {}, byDefault = false, folderTitle = () => "") {
   const childCounts = new Map();
   for (const thread of scan.threads) {
     if (thread.parent) childCounts.set(thread.parent, (childCounts.get(thread.parent) ?? 0) + 1);
@@ -74,12 +79,16 @@ export function classifyBots(scan, marker, manual = {}, byDefault = false) {
     const chosen = manual[thread.key] ?? byDefault;
     const parsed = parseBotTitle(thread.title, marker) ?? (chosen === true && thread.title ? { label: thread.title } : null);
     if (!parsed) continue;
+    // Read as the Status view reads it; its word in t3+'s words (the badge's glyph keys on them).
+    // A folder row names its project in its label only: the folder's name tells a status word
+    // t3+ cannot read from it (statusView.js hidesStatus), read only where a row needs it.
+    const status = readRowStatus(thread, null, thread.folderKey ? () => folderTitle(thread.folderKey) : null);
     bots.push({
       key: thread.key,
       thread,
       titleLabel: parsed.label,
-      status: parseRowStatus(thread.ariaLabel, thread.title),
-      statusLabel: parseRowStatusLabel(thread.ariaLabel, thread.title),
+      status: BOT_STATUS[status],
+      statusLabel: STATUS_WORDS[status],
       childCount: childCounts.get(thread.key) ?? 0,
     });
   }
@@ -402,6 +411,8 @@ const LAYOUT_ATTRS = [
   "data-t3plus-bot-lines",
   "data-t3plus-bot-hide",
   "data-t3plus-bot-status",
+  "data-t3plus-bot-time",
+  "data-t3plus-bot-time-line",
 ];
 
 /**
@@ -410,6 +421,13 @@ const LAYOUT_ATTRS = [
  *   line 2: latest message, one line, truncated
  * T3's branch line is hidden and the row body sizes to these two lines, so
  * every bot row is the same compact height whether or not T3 gave it a branch.
+ * Newer builds let rows be arranged. With the title on the top line, that line
+ * carries both the top and the title-line mark, and content.css makes it the two lines.
+ * A time the layout puts anywhere but at the end of the top line is T3's own item
+ * (T3_SELECTORS.rowTimeItem), and the status slot is empty: on the top line or beside
+ * the title it stays, marked so (data-t3plus-bot-time, not the status slot's mark).
+ * On another line, that line shows the time alone (data-t3plus-bot-time-line), and
+ * content.css puts it beside the name, where the slot shows it by default.
  */
 function markBotLayout(row, titleEl, label) {
   const body = [...row.children].find(
@@ -421,28 +439,77 @@ function markBotLayout(row, titleEl, label) {
   }
   // T3's own lines only: t3+'s appended meta line is not one of them.
   const lines = [...body.children].filter((child) => child?.nodeType === 1 && !child.hasAttribute(T3PLUS.ownedAttr));
-  const [top, titleLine, metaLine] = lines;
+  // Lines by what they hold, not where they are: newer builds let the title sit on any line
+  // (rows can be arranged) and fold a line with nothing on it. The first is the top line.
+  const top = lines[0];
+  const titleLine = (titleEl && lines.find((line) => line.contains(titleEl))) || lines[1];
+  const metaLines = lines.filter((line) => line !== top && line !== titleLine);
+  // T3's time item (the status shows in it too): kept where the two lines are, and on any
+  // other line that line shows it alone.
+  const timeEl = body.querySelector(T3_SELECTORS.rowTimeItem);
+  const time = timeEl && [top, titleLine].some((line) => line?.contains(timeEl)) ? timeEl : null;
+  const timeLine = timeEl && !time ? (metaLines.find((line) => line.contains(timeEl)) ?? null) : null;
+  if (timeEl) setAttr(timeEl, "data-t3plus-bot-time", time || timeLine ? "" : null);
   setAttr(body, "data-t3plus-bot-body", "");
-  setAttr(body, "data-t3plus-bot-lines", metaLine ? "3" : "2");
+  setAttr(body, "data-t3plus-bot-lines", metaLines.length ? "3" : "2");
   if (top) {
     setAttr(top, "data-t3plus-bot-top", "");
     setAttr(top, "data-t3plus-bot-name", label);
+    setAttr(top, "data-t3plus-bot-time-line", null);
+    if (top !== titleLine) setAttr(top, "data-t3plus-bot-title-line", null);
     for (const child of [...top.children]) {
       if (child.hasAttribute(T3PLUS.ownedAttr)) continue;
       // Both ways: while a row is dragged, T3 renders its drop label in the status
       // slot's element, and a hide mark left from then hid the status for good.
       const status = child.classList?.contains(T3_CLASSES.statusSlot);
-      setAttr(child, status ? "data-t3plus-bot-status" : "data-t3plus-bot-hide", "");
-      setAttr(child, status ? "data-t3plus-bot-hide" : "data-t3plus-bot-status", null);
+      // The title's own part of a top line it shares stays (what else it holds is hidden below).
+      const keep = !status && top === titleLine && Boolean(titleEl) && child.contains(titleEl);
+      // The part holding T3's time stays, showing only the time.
+      const timePart = !status && !keep && Boolean(time) && child.contains(time);
+      setAttr(child, "data-t3plus-bot-status", status ? "" : null);
+      setAttr(child, "data-t3plus-bot-time", timePart ? "" : null);
+      setAttr(child, "data-t3plus-bot-hide", status || keep || timePart ? null : "");
+      if (timePart && child !== time) hideBeside(child, [time]);
     }
   }
   if (titleLine) {
     setAttr(titleLine, "data-t3plus-bot-title-line", "");
-    for (const child of [...titleLine.children]) {
-      if (child !== titleEl && !child.contains(titleEl)) setAttr(child, "data-t3plus-bot-hide", "");
-    }
+    setAttr(titleLine, "data-t3plus-bot-time-line", null);
+    setAttr(titleLine, "data-t3plus-bot-hide", null);
+    hideBeside(titleLine, [titleEl, time]);
   }
-  if (metaLine) setAttr(metaLine, "data-t3plus-bot-hide", "");
+  for (const line of metaLines) {
+    setAttr(line, "data-t3plus-bot-title-line", null);
+    setAttr(line, "data-t3plus-bot-time-line", line === timeLine ? "" : null);
+    setAttr(line, "data-t3plus-bot-hide", line === timeLine ? null : "");
+    if (line === timeLine) hideBeside(line, [timeEl]);
+  }
+}
+
+/**
+ * Hides what a line (or a part of one) holds beside the elements it keeps shown (the title,
+ * T3's time): at each level from a kept element up to the line, the siblings (not t3+'s parts,
+ * nor T3's status slot), and none of the kept elements' own containers. With none of them on
+ * it, the whole line's content.
+ */
+function hideBeside(line, keep) {
+  const hide = (el) => {
+    if (!el.hasAttribute(T3PLUS.ownedAttr) && !el.classList?.contains(T3_CLASSES.statusSlot)) setAttr(el, "data-t3plus-bot-hide", "");
+  };
+  // Each kept element and its containers below the line.
+  const shown = new Set();
+  for (const el of keep) {
+    if (!el || el === line || !line.contains(el)) continue;
+    for (let up = el; up !== line; up = up.parentElement) shown.add(up);
+  }
+  if (!shown.size) {
+    for (const child of [...line.children]) hide(child);
+    return;
+  }
+  for (const el of shown) {
+    setAttr(el, "data-t3plus-bot-hide", null);
+    for (const sibling of [...el.parentElement.children]) if (!shown.has(sibling)) hide(sibling);
+  }
 }
 
 /**
@@ -687,7 +754,19 @@ const t3ElementPrefs = (prefs) => (prefs?.badges ? { ...prefs, badges: false } :
 /** Decorates the active thread breadcrumb without changing T3's route/header structure. */
 const ACTIONS_PREFIX = "Thread actions for ";
 /** The heading's actions button: T3 labels it with the raw title, marker and all. */
-const actionsButton = (heading) => heading.closest?.(`button[aria-label^="${ACTIONS_PREFIX}"]`) ?? null;
+const actionsButton = (heading) => heading.closest?.(T3_SELECTORS.threadActionsButton) ?? null;
+
+/**
+ * The actions button's label with `name` for the thread where T3's label `label` names it by
+ * its raw title `raw`: T3's English words, else its own words around the title (T3 in another
+ * language). Null when the label does not hold the title, or holds it more than once.
+ */
+function actionsLabel(label, raw, name) {
+  if (label.startsWith(ACTIONS_PREFIX)) return `${ACTIONS_PREFIX}${name}`;
+  // Only where the label holds the title once: a title that is also one of T3's words has no place to go.
+  const at = raw ? label.indexOf(raw) : -1;
+  return at >= 0 && label.indexOf(raw, at + 1) < 0 ? `${label.slice(0, at)}${name}${label.slice(at + raw.length)}` : null;
+}
 
 /**
  * Whether the label t3+ took off T3's actions button is still T3's: t3+'s is on it and
@@ -696,9 +775,11 @@ const actionsButton = (heading) => heading.closest?.(`button[aria-label^="${ACTI
  * not write a label it has not changed).
  */
 function rawLabelIsCurrent(button) {
-  const set = button.getAttribute("data-t3plus-set-label");
+  const set = button.getAttribute("data-t3plus-set-label") ?? "";
   const title = button.querySelector(T3_SELECTORS.breadcrumbHeading)?.textContent.trim() ?? "";
-  return button.getAttribute("aria-label") === set && set !== `${ACTIONS_PREFIX}${title}`;
+  // T3's label for the title it shows now: its own words around the title t3+ took that label for.
+  const t3Label = actionsLabel(button.getAttribute("data-t3plus-raw-label") ?? "", button.getAttribute("data-t3plus-raw-title") ?? "", title);
+  return button.getAttribute("aria-label") === set && set !== t3Label;
 }
 
 export function decorateBotBreadcrumb(doc, bot) {
@@ -716,6 +797,7 @@ export function decorateBotBreadcrumb(doc, bot) {
     if (heading && actionsButton(heading) === button) continue;
     if (rawLabelIsCurrent(button)) button.setAttribute("aria-label", button.getAttribute("data-t3plus-raw-label"));
     button.removeAttribute("data-t3plus-raw-label");
+    button.removeAttribute("data-t3plus-raw-title");
     button.removeAttribute("data-t3plus-set-label");
   }
   if (!heading) return;
@@ -730,9 +812,21 @@ export function decorateBotBreadcrumb(doc, bot) {
   // "Thread actions for [[t3plus:bot:v1]] Orchestrator" read out the marker: the bot's name instead.
   const button = actionsButton(heading);
   const label = button?.getAttribute("aria-label") ?? "";
-  const wanted = `${ACTIONS_PREFIX}${view.label}`;
-  if (button && label !== wanted) {
-    if (label !== button.getAttribute("data-t3plus-set-label")) button.setAttribute("data-t3plus-raw-label", label);
+  // Made from T3's own label each time, not from t3+'s on the button (which holds the name,
+  // and a chosen bot's stand-in can hold its title): T3's words around the title are kept
+  // when the name changes (screenshot mode). T3's own is the one t3+ took off, with the title
+  // it was taken for, while that is still T3's, else the one on the button (also when T3
+  // wrote t3+'s words itself: kept as T3's, not the stale one).
+  const kept = button?.getAttribute("data-t3plus-raw-label") ?? null;
+  const keep = kept !== null && rawLabelIsCurrent(button);
+  const own = keep ? kept : label;
+  const raw = keep ? (button.getAttribute("data-t3plus-raw-title") ?? "") : bot.thread?.title?.trim() || heading.textContent.trim();
+  const wanted = actionsLabel(own, raw, view.label);
+  if (button && wanted !== null && label !== wanted) {
+    button.setAttribute("data-t3plus-raw-label", own);
+    // The title only where T3's words are around it (another language): in English they come
+    // first, and the rest is the title.
+    setAttr(button, "data-t3plus-raw-title", own.startsWith(ACTIONS_PREFIX) ? null : raw);
     button.setAttribute("data-t3plus-set-label", wanted);
     button.setAttribute("aria-label", wanted);
   }

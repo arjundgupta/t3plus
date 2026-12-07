@@ -15,20 +15,28 @@
 //   apps/web/src/components/settings/SettingsPanels.tsx  Appearance sections
 // When one breaks, update it here and in src/styles/content.css (the CSS file
 // repeats the composer/backdrop selectors because manifest CSS cannot import JS).
+// Builds after 2026-11-16 (0.1.14, the 2026-12 nightlies) translate T3's labels: a hook
+// on English text keeps a markup alternative next to it where both builds have one.
 
 // Parts more than one selector below is built from, so a rename is one edit.
 /** The new-thread headline's classes: it hangs above the composer (ChatView.tsx). */
 const HANGING_HEADLINE = ".absolute.bottom-full";
-/** The thread breadcrumb in the top bar. */
-const THREAD_BREADCRUMB = '[aria-label="Thread breadcrumb"]';
+/** The thread breadcrumb in the top bar: by its label, or (translated) as the chat header's nav. */
+const THREAD_BREADCRUMB = ':is([aria-label="Thread breadcrumb"], [data-chat-header] nav)';
 /** T3's letter monogram for a project with no icon. */
 const PROJECT_MONOGRAM = '[data-slot="project-monogram"]';
-/** A card row's body (its lines), relative to the row, and its first line, relative to the body. */
+/** A card row's body (its lines), relative to the row, and its first line, relative to the body.
+ *  The first line is h-10 when a wrapping title shares it (newer builds let rows be arranged). */
 const CARD_ROW_BODY = ":scope > .relative.z-10";
-const ROW_TOP_LINE = ":scope > .h-5";
+const TOP_LINE = ":is(.h-5, .h-10)";
+const ROW_TOP_LINE = `:scope > ${TOP_LINE}`;
+/** A card row's project name (newer builds wrap the top line's items in a div). text-xs: a
+ *  receding slim row's title has the other classes, in text-sm. */
+const ROW_PROJECT_NAME = "span.truncate.font-normal.text-secondary-label.text-xs";
 /** A folder header's data-sidebar-row value starts so (SIDEBAR_ROW_PREFIX.folder). */
 const FOLDER_ROW_PREFIX = "folder:";
-const SETTINGS_BREADCRUMB = 'nav[aria-label="Settings breadcrumb"]';
+/** The Settings breadcrumb: by its label, or (translated) as the first thing in the Settings header. */
+const SETTINGS_BREADCRUMB = ':is(nav[aria-label="Settings breadcrumb"], [data-workspace-area="settings"] > header > nav)';
 const SKY_BACKDROP = ".sidebar-stage-backdrop";
 
 export const T3_SELECTORS = Object.freeze({
@@ -42,19 +50,26 @@ export const T3_SELECTORS = Object.freeze({
   composerShell: '[data-slot="composer-shell"]',
   /** Conversation pane behind the timeline and composer: hosts the t3+ backdrop layer. */
   conversationArea: '[data-workspace-area="conversation"]',
-  /** Composer overlay; its parent is the fallback backdrop host. On the new-thread
-   *  page (draft hero) it is centered with `items-center` (ChatView.tsx). */
+  /** Composer overlay; its parent is the fallback backdrop host. */
   composerOverlay: '[data-chat-composer-overlay="true"]',
+  /** The overlay on the new-thread page (draft hero, ChatView.tsx). Builds up to 2026-11-16
+   *  center it (items-center), later ones lay it out as a column with a ::before spacer; on
+   *  both it fills the pane (inset-0), where a docked composer's is inset-x-0 bottom-0. */
+  heroOverlay: '[data-chat-composer-overlay="true"]:is(.items-center, .inset-0)',
   /** Where T3's chat composer lives (ChatView.tsx: the overlay is workspace area "composer"). Editors
    *  outside it (e.g. the font preview on Settings > Appearance) are not chat composers. */
   chatComposerArea: '[data-chat-composer-overlay="true"], [data-workspace-area="composer"], [data-workspace-area="conversation"]',
   /** The composer stack inside the overlay; the draft headline hangs above it (bottom-full). */
   composerStack: '[data-chat-composer-stack="true"]',
-  /** The composer's lane: T3 pads its right side by --chat-lane-inset-end (room for the details card or a preview). */
-  composerLane: ".chat-composer-lane",
+  /** The composer's lane: T3 pads its right side by --chat-lane-inset-end (room for the details card or a preview).
+   *  The overlay's own child: newer builds give the class to other lanes too (an empty timeline's, side chats'). */
+  composerLane: '[data-chat-composer-overlay="true"] > .chat-composer-lane',
   /** The chat canvas: holds the timeline and the composer lane; T3 keeps the lane's room (--chat-lane-inset-end) on it. */
   chatCanvas: "[data-chat-canvas]",
-  /** The new-thread headline hanging above the composer (only in the centered hero state). */
+  /** The title of a note T3 shows over the chat ("Codex is not signed in on <machine>"). Only
+   *  the title: the rest of a note is T3's words, or an error or a provider's own message. */
+  chatBannerTitle: '[data-chat-canvas] [data-slot="alert"] [data-slot="alert-title"]',
+  /** The new-thread headline hanging above the composer (only in the hero state). */
   heroHeadline: `[data-chat-composer-stack="true"] > ${HANGING_HEADLINE}`,
   /** The same headline found from the overlay, without the stack hook (the health check
    *  must still see the page when only the stack hook was renamed). */
@@ -76,14 +91,19 @@ export const T3_SELECTORS = Object.freeze({
   nightSky: `${SKY_BACKDROP} svg[data-stage-art="nightly"]`,
   /** Appearance page sections, in render order. t3+ appends after the last one found. */
   appearanceSections: ["section#appearance", "section#appearance-interface"],
-  /** T3's thread details panel card (ThreadDetailsPanel) and its usage limits section. */
+  /** T3's thread details panel card (ThreadDetailsPanel) and its usage limits section (by its
+   *  label, or in any language by its hidden heading, ThreadDetailsSection.tsx). */
   threadDetailsCard: "[data-thread-details-card]",
-  threadDetailsUsage: 'section[aria-label="Usage limits"]',
+  threadDetailsUsage: 'section[aria-label="Usage limits"], section:has(> div > #thread-details-usage-heading)',
   /** Details card, Automations section: a task's schedule line and the panel's error are <p>s; the title is a span. */
   automationScheduleLine: "p",
   /** The Usage page chart (UsageProviderChart): "Daily processed tokens by provider", "Hourly cost by provider".
    *  Builds after 2026-11-16 dropped the label (the svg is aria-hidden); those match by the chart's own viewBox. */
   usageChart: 'svg[role="img"][aria-label$=" by provider"], svg[viewBox="0 0 960 260"][preserveAspectRatio="none"]:has(> path[fill="none"][stroke])',
+  /** The table T3 draws for screen readers beside a usage chart, and only then. */
+  usageChartTable: ":is(table.sr-only, .sr-only > table) > caption",
+  /** That table with no provider's column: the chart has nothing to plot (no usage in its window). */
+  usageChartNoSeries: ":is(table.sr-only, .sr-only > table) > thead > tr > th:only-child",
   /** A provider's line in that chart (relative to the chart's svg). */
   usageChartLine: 'path[fill="none"][stroke]',
   /** The composer's model picker; its aria-label names the model ("Claude Opus 5.5, High"). */
@@ -103,26 +123,51 @@ export const T3_SELECTORS = Object.freeze({
   /** T3's command palette and model picker, open: T3's thread keys do nothing then. */
   commandPaletteOpen: "[data-command-palette]",
   modelPickerOpen: "[data-model-picker-content]",
+  /** T3's shortcut recorder (Settings > Keybindings, a project script's key): a key pressed in it is being recorded. */
+  keybindingCapture: "[data-keybinding-capture]",
+  /** T3's right panel toggle, pressed: the panel is open (the newer builds' keybinding context "rightPanelOpen"). */
+  rightPanelOpen: '[data-right-panel-toggle][aria-pressed="true"]',
   /** T3's search results, shown in place of the thread list while searching. */
   threadSearchResults: "#sidebar-thread-search-results",
   /** T3's terminal drawer, open (its keybinding context "terminalOpen"). */
   terminalDrawer: "[data-thread-terminal-drawer]",
   /** What T3 counts as typing (lib/editableFocus.ts, its "editableFocus" context). */
   editable: 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]',
-  /** The right-hand slot of a sidebar row (time, status) where T3 puts its ⌘ jump hint. */
-  rowStatusSlot: ".ml-auto.min-w-8.shrink-0",
+  /** The right-hand slot of a sidebar row (time, status) where T3 puts its ⌘ jump hint. A card
+   *  row's slot drops min-w-8 when it shows no time (newer builds let rows be arranged). */
+  rowStatusSlot: '.ml-auto.min-w-8.shrink-0, [class~="group/sidebar-status-slot"]',
   /** <li> around a project folder header (Boring/project-grouped sidebar). */
   projectFolderItem: '[data-testid="sidebar-project-folder"]',
   /** A card row's first line (project badge, project name, status), relative to the row. */
-  cardRowTopLine: `${CARD_ROW_BODY} > .h-5`,
+  cardRowTopLine: `${CARD_ROW_BODY} > ${TOP_LINE}`,
   /** A card row's body, its lines relative to it (top, then the meta line under the title), and
    *  the top line's project name and badge, relative to the line. Without the body (a row in a
-   *  project's folder) the lines are the row's own. */
+   *  project's folder) the lines are the row's own. Newer builds hold the top line's items in a
+   *  div (the status slot stays beside it); a project icon still loading is a hidden <img>. */
   cardRowBody: CARD_ROW_BODY,
   rowTopLine: ROW_TOP_LINE,
   rowMetaLine: ":scope > .mt-0\\.5",
-  rowLineProject: ":scope > .truncate",
-  rowLineBadge: ":scope > img, :scope > span > img",
+  rowLineProject: `:scope > .truncate, :scope > div > ${ROW_PROJECT_NAME}`,
+  rowLineBadge: ":scope > img, :scope > span > img, :scope > div > img:not([hidden]), :scope > div > span > img",
+  /** An item of a row's line, newer builds (rows can be arranged, so any line can hold any
+   *  item): the project name, a machine (its icon, then its name, relative to the item), a
+   *  branch (a worktree's icon if it has one, then its name in a flex span), and the time or
+   *  the status T3 shows in its place. */
+  rowItemProject: ROW_PROJECT_NAME,
+  rowItemMachineName: ":scope > svg:first-child ~ span.truncate",
+  rowItemBranch: "span.flex.items-center:has(> span.flex.min-w-0)",
+  rowItemTime: ".tabular-nums",
+  /** That time item itself, where a layout puts the time anywhere but at the end of the top line
+   *  (there T3 draws it in the status slot). No other part of a row has both classes, nor any
+   *  part of an older build's row. */
+  rowTimeItem: "span.truncate.tabular-nums",
+  /** The items of a row's lines above the meta line (newer builds), relative to a card's body or
+   *  to a folder row, which has no body: the top line's (in its div, the status slot beside it),
+   *  the middle line's, and a multi-line folder row's title line (h-6), where a layout puts
+   *  items beside the title. */
+  rowLineItems: `${ROW_TOP_LINE} > div > *, :scope > .mt-1 > *, :scope > .h-6 > *`,
+  /** A card's project badge on its middle or meta line (newer builds), relative to the body. */
+  rowItemBadge: `:scope > :is(.mt-1, .mt-0\\.5) > :is(img:not([hidden]), ${PROJECT_MONOGRAM})`,
   /** A slim row's project badge slot (settled and snoozed rows outside a folder), relative to the row. */
   slimRowBadgeSlot: ":scope > * > span.shrink-0.items-center",
   /** A project's badge: its icon, or T3's letter monogram (an svg colored by its text color). */
@@ -135,6 +180,29 @@ export const T3_SELECTORS = Object.freeze({
   rowDirTitle: "span[dir]",
   /** The visible title span with its dir (rowVisibleTitle alone can be an icon's wrapper). */
   rowVisibleDirTitle: 'span[aria-hidden="true"][dir]',
+  /** The shimmering copy newer builds lay inside the title span while T3 writes a new title
+   *  (ActivityShimmerOverlay: aria-hidden, its own spans hold the title again). */
+  rowTitleShimmer: ".live-activity-focus",
+  /** A row's status icon (SidebarThreadRow.tsx TOP_STATUS_ICONS), first in the status's
+   *  medium-weight label wherever the row shows it: the status slot, a folder row's time slot,
+   *  or the time's place in an arranged row. Not the drag badge (a role="status"). */
+  rowStatusIcon: ":is(span, button).font-medium:not([role]) > svg:first-child",
+  /** Each of those icons by T3's name for it (lucide's, the same in every language), tested in
+   *  this order: a usage limit is the failed icon in the warning color. */
+  rowStatusIcons: Object.freeze({
+    limited: ".text-warning-foreground > svg.lucide-circle-alert",
+    failed: "svg.lucide-circle-alert",
+    approval: "svg.lucide-shield-question-mark, svg.lucide-shield-question",
+    input: "svg.lucide-message-circle-question-mark, svg.lucide-message-circle-question",
+    request: "svg.lucide-user-round",
+    woke: "svg.lucide-alarm-clock",
+    waiting: "svg.lucide-circle-dot-dashed",
+    working: "svg.lucide-circle-dashed",
+    connection: "svg.lucide-unplug",
+    done: "svg.lucide-circle-check",
+  }),
+  /** The badge T3 shows in a row's status's place while the row is dragged (where it would go). */
+  rowDropBadge: 'span[role="status"].pointer-events-none',
   /** A thread row's parent (data-sidebar-parent: a folder:<key>, shelf:<name> or a thread key). */
   rowParent: "[data-sidebar-parent]",
   /** A project folder's header row. */
@@ -150,6 +218,9 @@ export const T3_SELECTORS = Object.freeze({
   sidebarWrapper: "[data-slot='sidebar-wrapper']",
   /** The open thread's heading in the top bar. */
   breadcrumbHeading: `${THREAD_BREADCRUMB} h2`,
+  /** The heading's actions button (ChatHeader.tsx): by T3's English label, else (translated) as
+   *  the button that holds the title's chevron. */
+  threadActionsButton: 'button[aria-label^="Thread actions for "], button:has(> [data-thread-title-chevron])',
   /** The breadcrumb itself, its items' text (a workspace's name) and the badges in it. */
   breadcrumbNav: `nav${THREAD_BREADCRUMB}`,
   breadcrumbText: '[data-slot="workspace-breadcrumb-text"]',
@@ -157,10 +228,11 @@ export const T3_SELECTORS = Object.freeze({
   /** T3's tooltips and popovers (hover cards are ones too), and a thread hover card's title line. */
   tooltipPopup: '[data-slot="tooltip-popup"]',
   hoverCardTitle: '[data-slot="tooltip-popup"] div.truncate:is(.font-medium, .font-semibold)',
-  /** A hover card's other lines (project, machine, branch, model), the model's icon in one, and
-   *  T3's warning and error lines. */
+  /** A hover card's other lines (project, machine, branch, model), the model's icon in one (no
+   *  longer grayscale in newer builds; no other line has an .opacity-60), and T3's warning and
+   *  error lines. */
   hoverCardLine: ".grid > div",
-  modelIcon: ".grayscale",
+  modelIcon: ".grayscale, .opacity-60",
   warningLine: ".text-warning, .text-error, .text-destructive",
   /** A label T3 splits into parts (a project, then a branch): its parts are spans in a titled span. */
   splitLabel: "span[title]:has(> span + span)",
@@ -170,6 +242,10 @@ export const T3_SELECTORS = Object.freeze({
   /** The composer's context controls (workspace, branch) and the label in each. */
   composerContextControl: "[data-composer-context-control], [aria-label^='Branch: ']",
   composerLabel: "[data-composer-label]",
+  /** The permissions control among them (ComposerContextPermissions.tsx), which shows T3's word
+   *  for the mode ("Full access"): by its English label, or in any language by the mode's icon
+   *  (runtimeModeConfig.ts; no other context control draws one of them). */
+  composerPermissionsControl: "[aria-label^='Permissions: '], :has(> svg:is(.lucide-lock, .lucide-pen-line, .lucide-shield-check, .lucide-shield-off))",
   /** A row of the chat timeline, a message's markdown, a command run, monospace text. */
   timelineRow: "[data-timeline-row-id]",
   chatMarkdown: ".chat-markdown",
@@ -187,7 +263,7 @@ export const T3_SELECTORS = Object.freeze({
   settingsNavCurrent: '[data-settings-section][aria-current="page"]',
   settingsPageScroll: "[data-settings-page-scroll]",
   settingsPage: "[data-settings-page-scroll] > div",
-  /** The Settings header's page actions (General's "Restore device defaults", Close). */
+  /** The Settings header's page actions (General's "Restore device defaults", then Close, last). */
   settingsHeaderActions: `${SETTINGS_BREADCRUMB} ~ div`,
   // Used in content.css only (manifest CSS cannot import JS; manifest.test.js checks it
   // still uses them): the Settings breadcrumb and T3's active nav entry (they defer to
@@ -233,6 +309,8 @@ export const T3_ATTRS = Object.freeze({
   threadItem: "data-thread-item",
   sidebarRow: "data-sidebar-row",
   sidebarParent: "data-sidebar-parent",
+  /** A project folder header's new-thread button: its folder's row id ("folder:<projectKey>"). */
+  sidebarActionFor: "data-sidebar-action-for",
   /** A timeline row's kind ("turn-fold", "work-toggle", "work", ...) and a message's role. */
   timelineRowKind: "data-timeline-row-kind",
   messageRole: "data-message-role",
@@ -247,10 +325,9 @@ export const T3_ATTRS = Object.freeze({
 export const T3_CLASSES = Object.freeze({
   /** The status/time slot at the end of a sidebar row's top line. */
   statusSlot: "group/sidebar-status-slot",
-  /** The composer's lane (T3 animates its padding when the right side's room changes). */
+  /** The composer's lane (T3 animates its padding when the right side's room changes). Any
+   *  element with it, not just the composer's (T3_SELECTORS.composerLane). */
   composerLane: "chat-composer-lane",
-  /** On the composer overlay while it is centered (the new-thread hero). */
-  centered: "items-center",
   /** A sidebar title's state classes (SidebarThreadRow.tsx), which a bot's drawn name copies
    *  in content.css: seen, failed, and the slim rows' shades (as CSS escapes them). */
   titleTones: Object.freeze(["font-normal", "text-foreground\\/75", "text-foreground\\/95", "text-muted-foreground", "text-secondary-label", "text-secondary-label\\/70"]),

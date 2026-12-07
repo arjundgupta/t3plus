@@ -81,7 +81,15 @@ export function parseHomeFeedText(raw) {
       }),
     ),
     claudeSeries: series(d.claudeSeries),
+    // The providers whose usage T3 may not read until you allow it (T3 0.1.14 asks first):
+    // their spend and tokens stop at what was kept, and the Usage card says where to allow it.
+    usageAccess: [...new Set((Array.isArray(d.usageAccess) ? d.usageAccess : []).filter((p) => typeof p === "string" && /^[a-z][\w-]{0,23}$/i.test(p)))].slice(0, 8),
   };
+}
+
+/** The Usage card's line while T3 may not read some provider's usage, or null. */
+export function usageAccessNote(feed) {
+  return feed?.usageAccess?.length ? "Allow usage access in T3 Settings > Providers" : null;
 }
 
 

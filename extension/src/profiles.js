@@ -2,8 +2,8 @@ import { SIDEBAR_ROW_PREFIX, STORAGE_KEYS, T3PLUS, T3_ATTRS, T3_SELECTORS } from
 import { themeStamp } from "./color.js";
 import { LOOK, setLook } from "./composer.js";
 import { findSidebarInner, readRowTitle, threadKeyFromPath } from "./sidebar.js";
-import { rowStatusWord } from "./statusView.js";
-import { commandFor, isMac, isThreadCommand, labelFor, resolveRules, threadTarget } from "./threadShortcuts.js";
+import { readRowStatus } from "./statusView.js";
+import { commandFor, isMac, isStepCommand, isThreadCommand, labelFor, newerT3, resolveRules, threadTarget } from "./threadShortcuts.js";
 import { PROFILE_ICONS, profileIconSvg } from "./profileIcons.js";
 
 // Profiles, like Dia's (or Arc's spaces): each one shows a set of the sidebar's
@@ -36,7 +36,26 @@ const rowParentOf = (el) => el?.getAttribute(T3_ATTRS.sidebarParent) ?? "";
 const OFF_ATTR = "data-t3plus-profile-off";
 const THREAD_KEY = /^[^:\s]+:\S{1,300}$/;
 // Statuses that mean a thread is active right now: the most recent of a profile's threads.
-const ACTIVE_STATUS = /^(Working|Setting up|Goal|Waiting|Approval|Input|Request|Woke)$/;
+// statusView.js reads them (readRowStatus): T3's word on a row, else its status icon (T3 in
+// another language), else what the row last showed; anything else is no status here.
+const ACTIVE_STATUSES = new Set(["working", "preparing", "goal", "waiting", "approval", "input", "request", "woke"]);
+// Newer T3 builds list unsent drafts above the threads and number them first.
+const { draft: DRAFT_PREFIX } = SIDEBAR_ROW_PREFIX;
+const DRAFT_ROW = `[${T3_ATTRS.sidebarRow}^="${DRAFT_PREFIX}"]`;
+// The slot T3 puts a row's jump hint in (one selector or several).
+const ROW_STATUS_SLOT = [].concat(T3_SELECTORS.rowStatusSlot).join(", ");
+// T3's shortcut recorder (Settings > Keybindings, a script's key): a key pressed there is being
+// recorded. (Read from config.js when it lists it.)
+const KEYBINDING_CAPTURE = T3_SELECTORS.keybindingCapture ?? null;
+// A confirmation (T3's, or t3+'s own What's New sheet): the newer builds run none of these keys
+// from inside one.
+const CONFIRMATION = '[role="alertdialog"]';
+// t3+'s own sheet over the page (What's New): it takes the keys while it is open.
+const OWN_SHEET = `[${T3PLUS.ownedAttr}][aria-modal="true"]`;
+// How long after send and go to the next thread (Cmd+Enter) T3's move to the next thread is
+// still taken for that key's: T3 moves once the send's uploads and round trips are done (and,
+// while dictating, the transcription).
+const SEND_NEXT_MS = 30000;
 const MAX_PROFILES = 9;
 const MAX_PROJECTS = 1000;
 // When profiles first keep track, the projects T3 shows in this long (it may render
@@ -142,11 +161,24 @@ export function profileOf(state, projectKey) {
  */
 const eased = (anim) => anim?.effect?.getComputedTiming?.().progress ?? 1;
 
-/** "17h" / "3d" / "2w" -> minutes; null for anything else. */
+// The units of the age T3 shows on a row, in minutes: its English ones, and those it writes
+// in its other languages (its catalogs: "5 Min.", "3 j", "2 д", "3時間").
+const AGE_UNITS = new Map(
+  [
+    [1 / 60, ["s", "с", "秒", "초"]],
+    [1, ["m", "min", "Min.", "мин", "分", "분", "分钟"]],
+    [60, ["h", "Std.", "ч", "時間", "시간", "小时"]],
+    [1440, ["d", "T.", "j", "д", "日", "일", "天"]],
+    [10080, ["w"]],
+    [43200, ["mo"]],
+    [525600, ["y"]],
+  ].flatMap(([minutes, units]) => units.map((unit) => [unit, minutes])),
+);
+/** "17h" / "3d" / "5 min" -> minutes; null for anything else (a unit it does not know included). */
 function ageMinutes(text) {
-  const m = /^(\d+)\s*(s|m|h|d|w|mo|y)$/.exec(String(text).trim());
-  if (!m) return null;
-  return Number(m[1]) * { s: 1 / 60, m: 1, h: 60, d: 1440, w: 10080, mo: 43200, y: 525600 }[m[2]];
+  const m = /^(\d+)\s*(\S{1,4})$/u.exec(String(text).trim());
+  const unit = m ? AGE_UNITS.get(m[2]) : undefined;
+  return unit === undefined ? null : Number(m[1]) * unit;
 }
 
 /**
@@ -157,9 +189,12 @@ function ageMinutes(text) {
  *   scoped?       { get(profileId, path), set(profileId, path, value | null) }: a profile's own
  *                 settings (its glow and bubble colors in the dot's editor), settingsScopes.js,
  *   trackpad?     { onBegin(fn), onEnd?(fn) -> unsubscribe }: T3's reports of each touch on the
- *                 trackpad, and of its end (the fingers lifted and the momentum over).
+ *                 trackpad, and of its end (the fingers lifted and the momentum over),
+ *   threadKeybindings()  the rules of the user's keybindings.json (null without the file),
+ *   t3Version()   T3's version as the loader read it ("0.1.15-nightly.20261206.5838"; null or
+ *                 "unknown" when it could not): which of T3's key rules apply.
  */
-export function createProfiles({ win, doc, area, changedEvent, isEnabled = () => true, isDemo = () => false, onShown = null, onChange = null, onDelete = null, scoped = null, trackpad = null, threadKeybindings = () => null }) {
+export function createProfiles({ win, doc, area, changedEvent, isEnabled = () => true, isDemo = () => false, onShown = null, onChange = null, onDelete = null, scoped = null, trackpad = null, threadKeybindings = () => null, t3Version = () => null }) {
   // Screenshot mode: profile names are the user's own words ("Acme work"), so the
   // dots, chips and name pill say "Profile 1", "Profile 2". The rename field,
   // opened on purpose, keeps the real name.
@@ -501,6 +536,8 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   const threadProjects = new Map();
   const cssEscape = (v) => (win.CSS?.escape ? win.CSS.escape(v) : String(v).replace(/["\\]/g, "\\$&"));
   const rowOf = (inner, thread) => inner?.querySelector(`${T3_SELECTORS.threadItem}[${T3_ATTRS.threadItem}="${cssEscape(thread)}"] ${T3_SELECTORS.sidebarRow}`) ?? null;
+  /** A draft's row ("draft:<id>"), not a copy of t3+'s. */
+  const draftRowOf = (inner, key) => [...(inner?.querySelectorAll(`${DRAFT_ROW}[${T3_ATTRS.sidebarRow}="${cssEscape(key)}"]`) ?? [])].find((el) => !el.closest(`[${T3PLUS.ownedAttr}]`)) ?? null;
   /** Whether `inner` shows T3's list of threads (not Settings' own sidebar, a search's results, or no sidebar at all). */
   const listShown = (inner) => Boolean(inner?.querySelector(T3_SELECTORS.projectFolderItem) ?? inner?.querySelector(T3_SELECTORS.threadItem));
   /**
@@ -529,9 +566,11 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       const project = parentProject(rowParentOf(row));
       if (project === null || profileOf(state, project) !== id) continue;
       // The status after the title (a title can hold ", "), and the age from T3's slot,
-      // never the title itself (a thread titled "3m").
+      // never the title itself (a thread titled "3m"). A read only: what a row last showed is
+      // the Status view's to keep, and this read has no folder name to tell "Pending" by.
       const { title, titleEl } = readRowTitle(row);
-      let age = ACTIVE_STATUS.test(rowStatusWord(row.getAttribute("aria-label"), title)) ? 0 : Infinity;
+      const status = readRowStatus({ key: item.getAttribute(T3_ATTRS.threadItem), row, ariaLabel: row.getAttribute("aria-label") ?? "", title }, null, null, false);
+      let age = ACTIVE_STATUSES.has(status) ? 0 : Infinity;
       if (age) for (const el of row.querySelectorAll("span")) {
         if (el.childElementCount || el === titleEl || el.closest(`[${T3PLUS.ownedAttr}]`)) continue;
         const minutes = ageMinutes(el.textContent);
@@ -589,9 +628,12 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     else fade?.show();
   }
   function navigate(thread, fade = null) {
-    opening = { thread, at: Date.now() };
+    // A draft (newer builds number them with the threads) is no thread the address shows:
+    // nothing to wait for. Its address is /draft/<id>, as the one built below.
+    const draft = thread.startsWith(DRAFT_PREFIX);
+    if (!draft) opening = { thread, at: Date.now() };
     fade?.arm();
-    const row = rowOf(sidebarInner(), thread);
+    const row = draft ? draftRowOf(sidebarInner(), thread) : rowOf(sidebarInner(), thread);
     // The profile's rows are inert until the switch lands (and T3's list while the Status
     // view covers it): still T3's own navigation, inert lifted for the click.
     const lifted = row ? ownInert(row) : null;
@@ -709,6 +751,14 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     const owner = threadProfile(thread);
     if (owner === null) return; // pinned, settled, not rendered yet: decided when known
     routeSettled = true;
+    // One this window opened for a switch: not a thread opened from elsewhere. Only the
+    // newest such request counts as current; an older one landing late is overtaken.
+    const own = opening && Date.now() - opening.at < 1500;
+    // T3's next thread after send and go to the next thread, in another profile: the open
+    // profile's next one opens instead (nothing is noted for the other profile). Where T3's
+    // router holds that move back first (holdSend), a move it let through is no such one.
+    if (owner !== state.active && !own && !unblockSend && followSend(thread)) return;
+    dropNote();
     if (openLater !== null) {
       const wanted = openLater;
       openLater = null;
@@ -717,9 +767,6 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
         return;
       }
     }
-    // One this window opened for a switch: not a thread opened from elsewhere. Only the
-    // newest such request counts as current; an older one landing late is overtaken.
-    const own = opening && Date.now() - opening.at < 1500;
     if (own && opening.thread !== thread) return;
     if (own) opening = null;
     if (getOwn(state.last, owner) !== thread) {
@@ -1655,6 +1702,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     if (pending || dragging) event.preventDefault();
   };
   function onPointerDown(event) {
+    dropNote(); // clicked since a send: what opens next is the user's
     if (!isEnabled() || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey) return;
     const header = event.target.closest?.(T3_SELECTORS.folderHeader);
     if (!header || header.closest(`[${T3PLUS.ownedAttr}]`)) return;
@@ -1776,12 +1824,25 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   const onPointerCancel = (event) => endDrag(event, false);
   // ---------- T3's thread shortcuts, in the open profile (threadShortcuts.js) ----------
   const mac = isMac(win.navigator?.platform);
-  let rulesFor = { from: undefined, rules: [] };
+  // Which of T3's key rules apply: by T3's version, as the loader read it. When it could not
+  // tell, by the loader: the one that hands t3+ the keys first (inject/cdp-host.mjs) loads
+  // the newer builds, which turned the older loader's way in off.
+  let newerFor = { version: undefined, newer: null };
+  function newerRules() {
+    const version = t3Version?.() ?? null;
+    if (newerFor.version !== version) newerFor = { version, newer: newerT3(version) };
+    return newerFor.newer ?? Boolean(win.__t3plusKeysFirst);
+  }
+  let rulesFor = { from: undefined, newer: undefined, rules: [] };
   const threadRules = () => {
     const from = threadKeybindings?.() ?? null;
-    if (rulesFor.from !== from) rulesFor = { from, rules: resolveRules(from) };
+    const newer = newerRules();
+    if (rulesFor.from !== from || rulesFor.newer !== newer) rulesFor = { from, newer, rules: resolveRules(from, newer) };
     return rulesFor.rules;
   };
+  /** Whether `el` is in T3's shortcut recorder, where the key is being recorded. */
+  const recording = (el) => Boolean(KEYBINDING_CAPTURE && el?.closest?.(KEYBINDING_CAPTURE));
+  const inConfirmation = (el) => Boolean(el?.closest?.(CONFIRMATION));
   /** Whether profiles keep any project out of the open profile: then t3+ runs the keys. */
   const splitsProjects = () => isEnabled() && state.list.length > 1 && Object.values(state.projects).some((id) => id !== state.active);
   /** Whether a thread (its key) is the open profile's: by its project, not by what is
@@ -1791,11 +1852,14 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   // The open profile's threads as last seen in T3's list: used while the list is not
   // drawn (T3's search shows its results instead, and still jumps over the list).
   let lastListed = [];
-  /** The open profile's threads in T3's list order: { key, row }. Not drafts (T3 jumps over
-   *  threads only), not other profiles' threads, not the copies a switch slides. null where
-   *  T3 has no thread list to jump over (Settings). Only the first `withRows` have their
-   *  row looked up (the hints number nine; the keys and the search go by key): the others
-   *  have row null. */
+  /** The open profile's rows in T3's list order, as its keys number them: { key, row,
+   *  project }. Its threads, not other profiles' threads, not the copies a switch slides. In
+   *  the newer builds the unsent drafts above them come first, as T3 numbers them (none while
+   *  its search shows: T3 hides them then). A draft's row does not say its project and t3+
+   *  hides none: every profile lists them all. null where T3 has no thread list to jump over
+   *  (Settings). Only the first `withRows` have their row looked up (the hints number nine;
+   *  the keys and the search go by key): the others have row null. `project`: a thread's
+   *  folder's, null for a draft and for a thread out of any folder (pinned, settled). */
   function profileThreads(withRows = Infinity) {
     const inner = sidebarInner();
     const items = inner ? [...inner.querySelectorAll(T3_SELECTORS.threadItem)] : [];
@@ -1804,15 +1868,23 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       // the list: the open profile's threads as last listed. Anywhere else with no list
       // (Settings) T3's keys do nothing, and t3+'s neither: null.
       if (!doc.querySelector(T3_SELECTORS.threadSearchResults)) return null;
-      return lastListed.filter((key) => inOpenProfile(threadProjects.get(key) ?? null)).map((key) => ({ key, row: null }));
+      return lastListed.filter((key) => inOpenProfile(threadProjects.get(key) ?? null)).map((key) => ({ key, row: null, project: threadProjects.get(key) ?? null }));
     }
     const rows = [];
     const seen = new Set();
+    if (newerRules()) {
+      for (const row of inner.querySelectorAll(DRAFT_ROW)) {
+        const key = row.getAttribute(T3_ATTRS.sidebarRow);
+        if (seen.has(key) || row.closest(`[${T3PLUS.ownedAttr}]`)) continue;
+        seen.add(key);
+        rows.push({ key, row: rows.length < withRows ? row : null, project: null });
+      }
+    }
     // Each row's project, for the rows nested under it (a fork, a subagent): their parent
     // may be a thread drawn since the last sync, not yet in threadProjects.
     const projectOf = new Map();
     for (const item of items) {
-      if (item.closest("[data-t3plus-owned]")) continue;
+      if (item.closest(`[${T3PLUS.ownedAttr}]`)) continue;
       const key = item.getAttribute(T3_ATTRS.threadItem);
       if (!key || seen.has(key)) continue;
       seen.add(key);
@@ -1820,17 +1892,23 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       const project = projectOf.has(parent) ? projectOf.get(parent) : parentProject(parent);
       projectOf.set(key, project);
       if (!inOpenProfile(project)) continue;
-      rows.push({ key, row: rows.length < withRows ? item.querySelector(T3_SELECTORS.sidebarRow) : null });
+      rows.push({ key, row: rows.length < withRows ? item.querySelector(T3_SELECTORS.sidebarRow) : null, project });
     }
-    lastListed = rows.map((r) => r.key);
+    lastListed = rows.filter((r) => !r.key.startsWith(DRAFT_PREFIX)).map((r) => r.key);
     return rows;
   }
-  /** The open thread's key: T3's marked row in the list, else the address; null on a page
-   *  that is no thread (settings, a draft, a project page). */
+  /** The open row's key: T3's marked row in the list (a thread, or in the newer builds a draft
+   *  numbered with them), else the address; null on a page that is no thread (settings, a
+   *  draft T3 does not list, a project page). */
   function currentThreadKey() {
-    const open = sidebarInner()?.querySelector(`${T3_SELECTORS.threadItem} ${T3_SELECTORS.sidebarRow}[aria-current="page"]`);
+    const inner = sidebarInner();
+    const open = inner?.querySelector(`${T3_SELECTORS.threadItem} ${T3_SELECTORS.sidebarRow}[aria-current="page"]`);
     const item = open?.closest(T3_SELECTORS.threadItem);
     if (item) return item.getAttribute(T3_ATTRS.threadItem);
+    if (newerRules()) {
+      const draft = [...(inner?.querySelectorAll(`${DRAFT_ROW}[aria-current="page"]`) ?? [])].find((el) => !el.closest(`[${T3PLUS.ownedAttr}]`));
+      if (draft) return draft.getAttribute(T3_ATTRS.sidebarRow);
+    }
     const hash = win.location.hash ?? "";
     return threadKeyFromPath(hash.startsWith("#/") ? hash.slice(1).split(/[?#]/)[0] : win.location.pathname);
   }
@@ -1846,18 +1924,34 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       editableFocus: Boolean(el?.closest?.(T3_SELECTORS.editable)),
       isWeb: false,
       isDesktop: true,
+      ...newerContext(),
     };
   }
-  /** T3's thread keys over the open profile's threads. True when the key was one of them
-   *  (T3's own run of it is then skipped). */
-  function onThreadKey(event) {
+  /** The keys the newer builds add to every context: the platform, and whether the right panel is open. */
+  const newerContext = () => (newerRules() ? { isMac: mac, rightPanelOpen: Boolean(T3_SELECTORS.rightPanelOpen && doc.querySelector(T3_SELECTORS.rightPanelOpen)) } : {});
+  /** What T3 reads its hints' labels with: no context of the moment (shortcutLabelForCommand), its defaults. */
+  const labelContext = () => ({ terminalFocus: false, terminalOpen: false, previewFocus: false, previewOpen: false, isWeb: false, isDesktop: true, editableFocus: false, ...(newerRules() ? { isMac: mac } : {}) });
+  /**
+   * T3's thread keys over the open profile's rows. True when the key was one of them (T3's
+   * own run of it is then skipped). `phase`: "step" from the window's first listener (the
+   * newer builds step with Cmd+Shift+[ and ] in the capture phase, at the window), "jump" in
+   * the document's capture phase after that (they jump in the bubble phase), "any" without a
+   * first listener (the older builds run both in the bubble phase).
+   */
+  function onThreadKey(event, phase = "any") {
     if (event.defaultPrevented || !splitsProjects()) return false;
     if (editor?.contains(event.target)) return false; // typing a profile's name
+    if (recording(event.target)) return false;
     const command = commandFor(event, threadRules(), mac, () => shortcutContext(event.target));
     if (!isThreadCommand(command)) return false;
+    if (phase !== "any" && isStepCommand(command) !== (phase === "step")) return false;
     // T3 does nothing with these while its command palette or model picker is open (the
     // picker's own Cmd+digit picks a model): neither does t3+.
     if (doc.querySelector(`${T3_SELECTORS.commandPaletteOpen}, ${T3_SELECTORS.modelPickerOpen}`)) return false;
+    // Nor behind t3+'s own sheet (What's New), which has the keys while it is open. The newer
+    // builds run none of them from inside a confirmation: T3 holds the key there itself. The
+    // older ones still step and jump from one, so t3+ does too, in the profile.
+    if (doc.querySelector(OWN_SHEET) || (newerRules() && inConfirmation(event.target))) return false;
     if (!profileThreads(0)) return false; // no thread list here (Settings): T3 has none either
     event.preventDefault(); // T3 skips a key that is handled
     if (event.repeat) return true; // T3 does not repeat them either
@@ -1890,7 +1984,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       if (hintsShown) clearHints();
       return false;
     }
-    const context = shortcutContext(doc.activeElement);
+    const context = labelContext();
     const want = new Map();
     for (const [i, t] of (profileThreads(9) ?? []).slice(0, 9).entries()) {
       const label = t.row && labelFor(`thread.jump.${i + 1}`, threadRules(), mac, context);
@@ -1904,7 +1998,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       }
     }
     for (const [row, label] of want) {
-      const slot = row.querySelector(`${T3_SELECTORS.jumpHint}:not(.${HINT})`)?.parentElement ?? row.querySelector("[data-t3plus-bot-status]") ?? row.querySelector(T3_SELECTORS.rowStatusSlot);
+      const slot = row.querySelector(`${T3_SELECTORS.jumpHint}:not(.${HINT})`)?.parentElement ?? row.querySelector("[data-t3plus-bot-status]") ?? row.querySelector(ROW_STATUS_SLOT);
       if (!slot || slot.querySelector(`:scope > .${HINT}`)) continue;
       const hint = doc.createElement("kbd");
       hint.className = `${theirs.className} ${HINT}`.trim();
@@ -1942,18 +2036,190 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   const onKeyUp = (event) => {
     if (MODIFIER_KEYS.has(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) watchHints(false);
   };
-  const onBlur = () => watchHints(false);
+  const onBlur = () => {
+    watchHints(false);
+    dropNote(); // a notification or a link opens a thread while T3 is in the background
+  };
+  const onPopState = () => dropNote(); // back or forward: never T3's move after a send
 
+  // Send and go to the next thread (the newer builds' Cmd+Enter in a thread's composer): T3
+  // sends, then opens the thread after this one in its whole list, often another profile's.
+  // That move, made within a moment of the key and with nothing pressed or clicked since,
+  // opens the open profile's next thread instead. T3's router holds the move back before T3
+  // shows the thread (holdSend); without one to ask, followRoute takes it back after.
+  let sendNext = null; // { from, anchor, next, t3Next, profile, at }: the thread sent from (its address, its row), the open profile's rows after it then, T3's own, in which profile
+  let unblockSend = null; // lets T3's router go again (holdSend)
+  let sendTimer = 0; // drops the note once it is too old to count, and its hold with it
+  /** Lets T3's router go again. */
+  function liftHold() {
+    const unblock = unblockSend;
+    unblockSend = null;
+    try {
+      unblock?.();
+    } catch {
+      // T3's router went with the page
+    }
+  }
+  /** Forgets the send noted (and lets T3's router go). */
+  function dropNote() {
+    sendNext = null;
+    win.clearTimeout(sendTimer);
+    liftHold();
+  }
+  /** Whether a row is on T3's Settled or Snoozed shelf: T3's next thread is never one. */
+  const parked = (r) => [`${SHELF_PREFIX}settled`, `${SHELF_PREFIX}snoozed`].includes(rowParentOf(r.row));
+  /** Whether `thread` is T3's own pick now: the first of the rows T3 had after the sent one when
+   *  the key was pressed that is still listed and neither settled nor snoozed (T3 checks its
+   *  own again as it moves). Any thread when T3 drew no list then (its search in its place). */
+  function t3Pick(sent, thread) {
+    if (sent.t3Next === null) return true;
+    const inner = sidebarInner();
+    return thread === sent.t3Next.find((key) => {
+      const row = rowOf(inner, key);
+      return row !== null && !parked({ row });
+    });
+  }
+  /** Whether T3's move to `thread`, made at `at`, is its move after the send `sent`: in time,
+   *  away from the thread sent from, to T3's own pick, with the profile sent from still open. */
+  const afterSend = (sent, thread, at = Date.now()) => sent !== null && at - sent.at <= SEND_NEXT_MS && sent.from !== thread && sent.profile === state.active && t3Pick(sent, thread);
+  function noteSend(event) {
+    // A key pressed since (not the send key still held: T3 does not repeat it either): what
+    // opens next is the user's.
+    if (sendNext && !event.repeat && !MODIFIER_KEYS.has(event.key)) dropNote();
+    if (event.repeat || event.isComposing || !newerRules() || !splitsProjects()) return;
+    const el = event.target;
+    if (!el?.closest?.(T3_SELECTORS.composerEditor) || !el.closest(T3_SELECTORS.chatComposerArea) || !sendsToNext(event)) return;
+    const from = currentThread();
+    if (!from) return;
+    // The open profile's rows after this one, read now, as T3 reads its own: the send moves this
+    // thread to the top of its folder (T3 sorts a folder by the last message sent) before T3 moves.
+    const anchor = currentThreadKey();
+    const rows = profileThreads() ?? [];
+    const at = rows.findIndex((r) => r.key === anchor);
+    const next = at < 0 ? [] : rows.slice(at + 1).filter((r) => !r.key.startsWith(DRAFT_PREFIX) && !parked(r)).map((r) => r.key);
+    // T3's own: every row after this one in its whole list (every profile's), nothing settled or
+    // snoozed. Not known (null) while T3 draws no list: its search shows in the list's place (and
+    // opening a result keeps it), yet T3 still moves by its whole list.
+    const items = [...(sidebarInner()?.querySelectorAll(T3_SELECTORS.threadItem) ?? [])].filter((item) => !item.closest(`[${T3PLUS.ownedAttr}]`));
+    const i = items.findIndex((item) => item.getAttribute(T3_ATTRS.threadItem) === anchor);
+    const t3Next = !items.length ? null : i < 0 ? [] : items.slice(i + 1).map((item) => ({ key: item.getAttribute(T3_ATTRS.threadItem), row: item.querySelector(T3_SELECTORS.sidebarRow) })).filter((r) => !parked(r)).map((r) => r.key);
+    sendNext = { from, anchor, next, t3Next, profile: state.active, at: Date.now() };
+    win.clearTimeout(sendTimer);
+    sendTimer = win.setTimeout(dropNote, SEND_NEXT_MS);
+    holdSend();
+  }
+  // T3's router (window.__TSR_ROUTER__) asks each of its blockers before it moves: T3's move into
+  // another profile after the send is held back there, before T3 shows the thread, since showing
+  // it marks it seen (its Completed and Woke marks go). The open profile's next one opens instead.
+  function holdSend() {
+    if (unblockSend) return; // held already: the hold reads the note when asked
+    try {
+      const history = win.__TSR_ROUTER__?.history;
+      if (typeof history?.block !== "function") return; // no router to ask: followRoute takes T3's move back after it
+      const unblock = history.block({ enableBeforeUnload: false, blockerFn: holdsMove });
+      if (typeof unblock === "function") unblockSend = unblock;
+    } catch {
+      // not held: followRoute takes T3's move back after it
+    }
+  }
+  /** T3's router asks before a move: true holds it back (T3's move after the send into another
+   *  profile, its own pick). Never throws: T3 drops a move its blocker throws on. */
+  function holdsMove(move) {
+    try {
+      const sent = sendNext;
+      const thread = move?.action === "PUSH" ? threadKeyFromPath(move.nextLocation?.pathname ?? "") : null;
+      // Never one this window opens itself (a switch, its slide).
+      if (!running || !sent || !thread || slide || landing || (opening && Date.now() - opening.at < 1500)) return false;
+      const owner = threadProfile(thread);
+      const at = Date.now();
+      if (owner === null || owner === state.active || !afterSend(sent, thread, at)) return false;
+      // Held: the note waits for the follow, a task later (once T3's router has dropped the move),
+      // which judges the move as at its time, however late it runs.
+      win.clearTimeout(sendTimer);
+      win.setTimeout(() => {
+        if (running && !followSend(thread, at)) dropNote();
+      }, 0);
+      return true;
+    } catch {
+      liftHold(); // every move goes through, and followRoute takes T3's back after it
+      return false;
+    }
+  }
+  /** Whether `event` is send and go to the next thread in a thread's composer, by the rules in
+   *  force: with no turn running (with one, T3 sends alongside it and stays), and under either
+   *  send setting (Enter or Cmd+Enter sends), which t3+ cannot see. The page is read only for
+   *  a key some rule has. */
+  function sendsToNext(event) {
+    let context = null;
+    const read = (composerRequiresModifier) => () => ({
+      ...(context ??= { ...shortcutContext(event.target), composerFocus: true, editableFocus: true, draftThreadRoute: false, turnRunning: false, composerEmpty: false }),
+      composerRequiresModifier,
+    });
+    return [false, true].some((modifier) => commandFor(event, threadRules(), mac, read(modifier)) === "composer.sendAndNextThread");
+  }
+  /**
+   * T3 opened `thread`, another profile's, after send and go to the next thread (or is about
+   * to: held back): the open profile's next thread opens instead, as T3 picks it. That is the
+   * first of the rows noted after the sent one when the key was pressed (no draft, nothing
+   * settled or snoozed) that is still listed and still neither, as T3 checks its own again.
+   * Past its last, a new thread in the same project (its folder's button), as T3 does past the
+   * end of its list; failing that, the thread sent from (still open where T3's move was held
+   * back: nothing to open). The note is used up. False when the move, made at `at`, was no such
+   * one (not T3's own pick, too late, or the profile changed since the send).
+   */
+  function followSend(thread, at = Date.now()) {
+    const sent = sendNext;
+    dropNote();
+    if (!afterSend(sent, thread, at)) return false;
+    const listed = new Set((profileThreads() ?? []).filter((r) => !parked(r)).map((r) => r.key));
+    const next = sent.next.find((key) => listed.has(key));
+    if (next) navigate(next);
+    else if (!newThreadIn(threadProjects.get(sent.anchor) ?? threadProjects.get(sent.from)) && currentThread() !== sent.from) navigate(sent.from);
+    return true;
+  }
+  /** Asks T3 for a new thread in `project`, by its folder's own button (newer builds); false without one in reach. */
+  function newThreadIn(project) {
+    const attr = T3_ATTRS.sidebarActionFor;
+    if (!project || !attr) return false;
+    const button = [...(sidebarInner()?.querySelectorAll(`[${attr}="${cssEscape(FOLDER_PREFIX + project)}"]`) ?? [])].find((el) => !el.closest(`[${T3PLUS.ownedAttr}]`));
+    const lifted = button ? ownInert(button) : null;
+    if (!lifted) return false;
+    for (const el of lifted) el.removeAttribute("inert");
+    try {
+      button.click();
+    } finally {
+      for (const el of lifted) el.setAttribute("inert", "");
+    }
+    return true;
+  }
+  // The newer builds step at the window in the capture phase and stop the key there: the
+  // document never hears it. Where the loader hands t3+ each key before T3's own listeners
+  // (window.__t3plusKeysFirst, inject/cdp-host.mjs), t3+ steps from there (start()). The jumps
+  // (T3 runs them in the bubble phase) and t3+'s own keys stay in the document's capture
+  // phase, which skips a key already run first: no key runs twice.
+  const firstSeen = new WeakMap(); // keydown event -> whether its step was run
+  const onKeyFirst = (event) => {
+    if (firstSeen.has(event)) return;
+    // T3 may stop a key at the window (its steps, a send while dictating): noted here first.
+    noteSend(event);
+    firstSeen.set(event, onThreadKey(event, "step"));
+  };
   const onKeyDown = (event) => {
     if (event.key === "Escape" && dragging) endDrag(event, false);
     if (MODIFIER_KEYS.has(event.key) && splitsProjects()) watchHints(true);
-    if (onThreadKey(event)) return;
+    if (!firstSeen.has(event)) noteSend(event); // (else noted first, onKeyFirst)
+    const first = firstSeen.get(event);
+    if (first || onThreadKey(event, first === undefined ? "any" : "jump")) return;
     // Ctrl+Shift+1..9: open that profile. Cmd+digit stays T3's. Not while the
     // rename field is in use (the editor belongs to the profile being renamed).
     if (!isEnabled() || !event.ctrlKey || !event.shiftKey || event.metaKey || event.altKey) return;
     if (editor?.contains(event.target)) return;
-    // In T3's terminal the keys belong to the program running there (vim's Ctrl+^).
-    if (event.target?.closest?.(T3_SELECTORS.terminal)) return;
+    // In T3's terminal the keys belong to the program running there (vim's Ctrl+^), in its
+    // shortcut recorder to the shortcut being recorded.
+    if (event.target?.closest?.(T3_SELECTORS.terminal) || recording(event.target)) return;
+    // None behind t3+'s own sheet, nor in the newer builds from inside a confirmation (T3 runs
+    // no shortcut there; the older ones still do, and so does this key there).
+    if (doc.querySelector(OWN_SHEET) || (newerRules() && inConfirmation(event.target))) return;
     const n = /^Digit([1-9])$/.exec(event.code)?.[1];
     const target = n && state.list[Number(n) - 1];
     if (!target) return;
@@ -2132,8 +2398,11 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       doc.addEventListener("pointerup", onPointerUp, true);
       doc.addEventListener("pointercancel", onPointerCancel, true);
       doc.addEventListener("keydown", onKeyDown, true);
+      // Handed each key before T3's own listeners, where the loader does that (onKeyFirst).
+      if (win.__t3plusKeysFirst) win.__t3plusKeydown = onKeyFirst;
       doc.addEventListener("keyup", onKeyUp, true);
       win.addEventListener("blur", onBlur);
+      win.addEventListener("popstate", onPopState);
       doc.addEventListener("click", onClick, true);
       doc.addEventListener("contextmenu", onContextMenu, true);
       doc.addEventListener("selectstart", onSelectStart, true);
@@ -2155,8 +2424,12 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       doc.removeEventListener("pointerup", onPointerUp, true);
       doc.removeEventListener("pointercancel", onPointerCancel, true);
       doc.removeEventListener("keydown", onKeyDown, true);
+      // Only while it is this copy's (another copy of t3+ may have set its own since).
+      if (win.__t3plusKeydown === onKeyFirst) win.__t3plusKeydown = null;
+      dropNote(); // the note, and its hold on T3's router
       doc.removeEventListener("keyup", onKeyUp, true);
       win.removeEventListener("blur", onBlur);
+      win.removeEventListener("popstate", onPopState);
       if (hintTimer) win.clearInterval(hintTimer);
       hintTimer = 0;
       clearHints();

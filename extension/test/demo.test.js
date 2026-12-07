@@ -404,6 +404,70 @@ test("settings flows keep screenshot mode honest: an import leaves it on, a fail
   app.stop();
 });
 
+test("screenshot mode covers the machine in T3's notes over the chat (newer builds): the stand-in Run on shows; this computer and T3's words stay", () => {
+  // T3 0.1.15 ProviderStatusBanner.tsx: an alert in the chat canvas, outside the composer and the timeline.
+  const banner = (id, title) => `<div class="chat-banner-lane pointer-events-none absolute top-0 z-30 flex flex-col"><div class="pointer-events-auto mx-auto w-fit pt-3">
+    <div data-slot="alert" data-variant="default" role="status"><div class="flex flex-wrap items-start gap-2"><svg aria-hidden="true"></svg>
+      <div class="flex-1"><div data-slot="alert-title" id="${id}">${title}</div>
+      <div data-slot="alert-description"><div><span id="${id}-text">Sign in to use it here.</span><button id="${id}-button">Set up Codex</button></div></div></div>
+      <div data-slot="alert-action"><button aria-label="Dismiss Codex setup"></button></div></div></div></div></div>`;
+  const html = `<div id="root"><div class="relative flex min-h-0 min-w-0 flex-1"><div data-chat-canvas="">
+      ${banner("signin", "Codex is not signed in on Sam's MacBook Pro")}
+      ${banner("setup", "Claude is not set up on Sam's MacBook Pro")}
+      ${banner("here", "Codex is not signed in on this computer")}
+      <div class="messages-timeline-scroll"><div data-timeline-row-id="m" data-timeline-row-kind="message" data-message-role="user"><p>Book my dentist at 3pm please</p></div></div>
+    </div></div>
+    <div data-chat-composer-overlay="true"><button id="runon" aria-label="Run on" data-composer-context-control="" data-composer-shortcut="composer.host"><span data-composer-label="">Sam's MacBook Pro</span></button></div></div>`;
+  const doc = createDom("/env1/t1", html).window.document;
+  const demo = createDemoMode(doc);
+  demo.apply({});
+  const t = (id) => doc.getElementById(id).textContent.replace(/\s+/g, " ").trim();
+  const machine = t("runon");
+  assert.notEqual(machine, "Sam's MacBook Pro");
+  assert.equal(t("signin"), `Codex is not signed in on ${machine}`);
+  assert.equal(t("setup"), `Claude is not set up on ${machine}`);
+  assert.equal(t("here"), "Codex is not signed in on this computer");
+  assert.equal(t("signin-text"), "Sign in to use it here.");
+  assert.equal(t("signin-button"), "Set up Codex");
+  demo.restore();
+  assert.equal(t("signin"), "Codex is not signed in on Sam's MacBook Pro");
+  assert.equal(t("setup"), "Claude is not set up on Sam's MacBook Pro");
+});
+
+test("screenshot mode covers only the titles of T3's notes over the chat: an error or a provider's message stays as T3 shows it, in either build", () => {
+  // ChatBannerLane (T3 0.1.10 and 0.1.15): ThreadErrorBanner (no title) and ProviderStatusBanner.
+  // Their sentences start like T3's name sentences ("Created <project>", "From <machine>").
+  const ERROR = "Created a worktree, but the turn failed: exit code 1";
+  const MESSAGE = "From 0.40 on, Codex needs a newer CLI: update it, then refresh.";
+  const html = `<div id="root"><div data-chat-canvas="">
+      <div class="chat-banner-lane pointer-events-none absolute top-0 z-30 flex flex-col">
+        <div class="pointer-events-auto mx-auto w-fit pt-3"><div data-slot="alert" data-variant="error" role="alert"><svg></svg>
+          <div data-slot="alert-description"><div class="min-w-0"><div id="err" class="whitespace-pre-wrap break-words line-clamp-3">${ERROR}</div><button>Show full error</button></div></div>
+        </div></div>
+        <div class="pointer-events-auto mx-auto w-fit pt-3"><div data-slot="alert" role="status"><svg></svg>
+          <div data-slot="alert-title" id="prov">Codex provider status</div>
+          <div data-slot="alert-description"><div class="flex flex-col gap-2"><div class="line-clamp-3" id="msg">${MESSAGE}</div><button>Refresh</button></div></div>
+        </div></div>
+      </div>
+      <div class="messages-timeline-scroll"></div>
+    </div>
+    <div data-chat-composer-overlay="true"><button id="runon" aria-label="Run on" data-composer-context-control=""><span data-composer-label="">Sam's Mac mini</span></button></div></div>`;
+  for (const t3Version of ["0.1.10-nightly.20261116.4800", "0.1.15-nightly.20261206.5838"]) {
+    const dom = createDom("/env1/t1", html);
+    dom.window.__t3plusBoot = { t3Version };
+    const doc = dom.window.document;
+    const demo = createDemoMode(doc);
+    demo.apply({});
+    const t = (id) => doc.getElementById(id).textContent;
+    assert.notEqual(t("runon"), "Sam's Mac mini", `${t3Version}: Run on is covered`);
+    assert.equal(t("err"), ERROR, t3Version);
+    assert.equal(t("msg"), MESSAGE, t3Version);
+    assert.equal(t("prov"), "Codex provider status", t3Version);
+    demo.restore();
+    assert.equal(t("runon"), "Sam's Mac mini");
+  }
+});
+
 test("screenshot mode's prune() lets go of what T3 removed: a restore then writes only on what is still on the page", () => {
   const card = (id, project, branch) => `<div data-slot="tooltip-popup" id="${id}"><div data-slot="tooltip-viewport"><div class="flex min-w-0 max-w-80 flex-col gap-2 px-1 py-2">
     <div class="min-w-0 truncate text-xs leading-tight font-medium text-foreground">Rotate the keys</div>

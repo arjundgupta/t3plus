@@ -11,6 +11,14 @@
 // these commands, the user's keybindings.json over them (any command: a rule for another
 // command on the same key wins over the jump, as in T3), the last matching rule wins, and
 // `when` clauses count.
+//
+// T3 builds after 0.1.10-nightly.20261116 changed some of this: three new commands
+// (terminal.previous, terminal.next, composer.sendAndNextThread), defaults that give a
+// focused terminal Cmd+Shift+[ and ] for its own tabs, the `when` keys isMac and
+// rightPanelOpen, a stricter key parser, and `when` names read from the context's own keys
+// only. The functions here take `newer` for those rules (false: the older ones, as before).
+// They also step with Cmd+Shift+[ and ] in the capture phase and jump with Cmd+1-9 in the
+// bubble phase, and number unsent drafts (listed above the threads) first: profiles.js.
 
 const MAX_RULES = 256; // T3's MAX_KEYBINDINGS_COUNT
 const MAX_WHEN_DEPTH = 64; // T3's MAX_WHEN_EXPRESSION_DEPTH
@@ -36,28 +44,100 @@ const KNOWN_COMMANDS = new Set([
   ...n9("modelPicker.jump"), "thread.stop", "thread.steerQueuedMessage", "thread.editQueuedMessage", "thread.previous",
   "thread.next", "thread.copyReference", "thread.settle", "thread.pin", "thread.regenerateTitle", "thread.undo", ...n9("thread.jump"),
 ]);
-const knownCommand = (command) => KNOWN_COMMANDS.has(command) || /^script\.[a-z0-9][a-z0-9-]{0,23}\.run$/.test(command);
+// The commands the newer builds added.
+const NEWER_COMMANDS = new Set(["terminal.previous", "terminal.next", "composer.sendAndNextThread"]);
+const knownCommand = (command, newer) => KNOWN_COMMANDS.has(command) || (newer && NEWER_COMMANDS.has(command)) || /^script\.[a-z0-9][a-z0-9-]{0,23}\.run$/.test(command);
 
+const JUMP_RULES = Array.from({ length: 9 }, (_, i) => ({ key: `mod+${i + 1}`, command: `thread.jump.${i + 1}`, when: "!modelPickerOpen && isDesktop" }));
 /** T3's own rules for these commands. */
 export const DEFAULT_THREAD_RULES = Object.freeze([
   { key: "mod+shift+[", command: "thread.previous" },
   { key: "mod+shift+]", command: "thread.next" },
-  ...Array.from({ length: 9 }, (_, i) => ({ key: `mod+${i + 1}`, command: `thread.jump.${i + 1}`, when: "!modelPickerOpen && isDesktop" })),
+  ...JUMP_RULES,
 ]);
+/**
+ * The newer builds' rules for these keys, in T3's order: a focused terminal takes Cmd+Shift+[
+ * and ] on a Mac (later than the thread rules, so it wins there), Ctrl+Alt+[ and ] elsewhere.
+ * The composer's send keys are here for send and go to the next thread (Cmd+Enter), which
+ * profiles.js keeps to the open profile: the other sends on its key decide when it is one.
+ */
+export const NEWER_THREAD_RULES = Object.freeze([
+  { key: "ctrl+alt+[", command: "terminal.previous", when: "terminalFocus && !isMac" },
+  { key: "ctrl+alt+]", command: "terminal.next", when: "terminalFocus && !isMac" },
+  { key: "mod+shift+enter", command: "thread.steerQueuedMessage", when: "!terminalFocus" },
+  { key: "mod+enter", command: "composer.sendAlternate", when: "composerFocus && turnRunning" },
+  { key: "mod+enter", command: "composer.sendBackground", when: "composerFocus && draftThreadRoute" },
+  { key: "mod+alt+enter", command: "composer.sendBackground", when: "composerFocus && draftThreadRoute" },
+  { key: "mod+alt+enter", command: "composer.sendAndNewThread", when: "composerFocus && !draftThreadRoute" },
+  { key: "mod+enter", command: "composer.sendAndNextThread", when: "composerFocus && !draftThreadRoute && !turnRunning" },
+  {
+    key: "ctrl+enter",
+    command: "thread.steerQueuedMessage",
+    when: "!terminalFocus && (!editableFocus || composerFocus) && (isMac || !composerFocus || composerEmpty)",
+  },
+  { key: "mod+shift+[", command: "thread.previous" },
+  { key: "mod+shift+]", command: "thread.next" },
+  { key: "cmd+shift+[", command: "terminal.previous", when: "terminalFocus && isMac" },
+  { key: "cmd+shift+]", command: "terminal.next", when: "terminalFocus && isMac" },
+  ...JUMP_RULES,
+]);
+// The sends the newer builds read against their send setting (shortcutForContext): where Enter
+// makes a new line (composerRequiresModifier), their plain "mod+enter" means Cmd+Shift+Enter.
+const COMPOSER_SENDS = new Set(["composer.sendAlternate", "composer.sendBackground", "composer.sendAndNextThread"]);
+
+// ---------- Which rules a T3 build follows ----------
+
+const VERSION = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+function versionParts(text) {
+  const m = VERSION.exec(String(text ?? "").trim());
+  return m ? { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ? m[4].split(".") : [] } : null;
+}
+/** Semver order: below 0 when `a` comes first. */
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i += 1) if (a.core[i] !== b.core[i]) return a.core[i] - b.core[i];
+  if (!a.pre.length || !b.pre.length) return b.pre.length - a.pre.length; // a release comes after its nightlies
+  for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i += 1) {
+    const [x, y] = [a.pre[i], b.pre[i]];
+    if (x === y) continue;
+    const [nx, ny] = [/^\d+$/.test(x), /^\d+$/.test(y)];
+    if (nx && ny) return Number(x) - Number(y);
+    if (nx !== ny) return nx ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return a.pre.length - b.pre.length;
+}
+// The last build known to follow the older rules.
+const OLDER_RULES_UNTIL = versionParts("0.1.10-nightly.20261116.4800");
+
+/**
+ * Whether T3 `version` (as the loader reads it: "0.1.15-nightly.20261206.5838", "0.1.14")
+ * follows the newer rules: any build after 0.1.10-nightly.20261116.4800. null when the
+ * version says nothing ("unknown", none).
+ */
+export function newerT3(version) {
+  const parts = versionParts(version);
+  return parts ? compareVersions(parts, OLDER_RULES_UNTIL) > 0 : null;
+}
 
 export const isThreadCommand = (command) => /^thread\.(jump\.[1-9]|previous|next)$/.test(command ?? "");
+/** thread.previous / thread.next (the newer builds run them in the capture phase). */
+export const isStepCommand = (command) => command === "thread.previous" || command === "thread.next";
 
 // ---------- Parsing (T3's parseKeybindingShortcut, parseKeybindingWhenExpression) ----------
 
 /** "mod+shift+[" -> { key: "[", metaKey, ctrlKey, shiftKey, altKey, modKey }, or null as T3 rejects it. */
-export function parseShortcut(value) {
+export function parseShortcut(value, newer = false) {
   const tokens = String(value).toLowerCase().split("+").map((t) => t.trim());
   let trailing = 0;
   while (tokens[tokens.length - 1] === "") {
     trailing += 1;
     tokens.pop();
   }
-  if (trailing > 0) tokens.push("+"); // "mod+" and "mod++" both mean Cmd and the + key
+  if (trailing > 0) {
+    // "mod++" means Cmd and the + key. The older builds read "mod+" so too; the newer reject it.
+    if (newer && trailing !== 2) return null;
+    tokens.push("+");
+  }
   if (!tokens.length || tokens.some((t) => t.length === 0)) return null;
   const s = { key: null, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, modKey: false };
   for (const token of tokens) {
@@ -67,7 +147,8 @@ export function parseShortcut(value) {
     else if (token === "alt" || token === "option") s.altKey = true;
     else if (token === "mod") s.modKey = true;
     else {
-      if (s.key !== null) return null;
+      // The newer builds also reject a key with a space inside ("page up").
+      if (s.key !== null || (newer && /\s/.test(token))) return null;
       s.key = token === "space" ? " " : token === "esc" ? "escape" : token;
     }
   }
@@ -145,18 +226,22 @@ export function parseWhen(expression) {
   return tree && at === tokens.length ? tree : null;
 }
 
-function evaluate(node, context) {
-  if (node.type === "identifier") return node.name === "true" ? true : node.name === "false" ? false : Boolean(context[node.name]);
-  if (node.type === "not") return !evaluate(node.node, context);
-  if (node.type === "and") return evaluate(node.left, context) && evaluate(node.right, context);
-  return evaluate(node.left, context) || evaluate(node.right, context);
+/** `own`: the newer builds' reading, where a name the context has only by inheritance ("constructor") is false. */
+function evaluate(node, context, own) {
+  if (node.type === "identifier") {
+    if (node.name === "true" || node.name === "false") return node.name === "true";
+    return (!own || Object.hasOwn(context, node.name)) && Boolean(context[node.name]);
+  }
+  if (node.type === "not") return !evaluate(node.node, context, own);
+  if (node.type === "and") return evaluate(node.left, context, own) && evaluate(node.right, context, own);
+  return evaluate(node.left, context, own) || evaluate(node.right, context, own);
 }
 
-function compile(rule) {
-  if (!rule || typeof rule.key !== "string" || typeof rule.command !== "string" || !knownCommand(rule.command)) return null;
+function compile(rule, newer) {
+  if (!rule || typeof rule.key !== "string" || typeof rule.command !== "string" || !knownCommand(rule.command, newer)) return null;
   const key = rule.key.trim();
   if (!key || key.length > MAX_KEY_LENGTH) return null;
-  const shortcut = parseShortcut(key);
+  const shortcut = parseShortcut(key, newer);
   if (!shortcut) return null;
   let when = null;
   if (rule.when !== undefined && rule.when !== null) {
@@ -166,17 +251,21 @@ function compile(rule) {
     when = parseWhen(text);
     if (!when) return null;
   }
-  return { command: rule.command, shortcut, when };
+  const plainSend = newer && COMPOSER_SENDS.has(rule.command) && shortcut.key === "enter" && shortcut.modKey && !shortcut.metaKey && !shortcut.ctrlKey && !shortcut.altKey && !shortcut.shiftKey;
+  return { command: rule.command, shortcut, when, own: newer, ...(plainSend ? { withModifier: { ...shortcut, shiftKey: true } } : {}) };
 }
+/** A rule's key in `context` (T3's shortcutForContext): a send's Cmd+Enter is Cmd+Shift+Enter where Enter makes a new line. */
+const shortcutIn = (r, context) => (r.withModifier && context.composerRequiresModifier ? r.withModifier : r.shortcut);
 
 /**
  * The rules in force, as T3 merges them: its defaults (here, those of the thread
  * commands) for every command the user's file has no valid rule for, then the user's.
- * `fromFile`: the file's rules (any command), or null without a file.
+ * `fromFile`: the file's rules (any command), or null without a file. `newer`: the rules
+ * of T3 builds after 0.1.10-nightly.20261116 (newerT3).
  */
-export function resolveRules(fromFile) {
-  const custom = Array.isArray(fromFile) ? fromFile.map(compile).filter(Boolean).slice(-MAX_RULES) : [];
-  const defaults = DEFAULT_THREAD_RULES.map(compile);
+export function resolveRules(fromFile, newer = false) {
+  const custom = Array.isArray(fromFile) ? fromFile.map((rule) => compile(rule, newer)).filter(Boolean).slice(-MAX_RULES) : [];
+  const defaults = (newer ? NEWER_THREAD_RULES : DEFAULT_THREAD_RULES).map((rule) => compile(rule, newer));
   if (!custom.length) return defaults;
   const overridden = new Set(custom.map((r) => r.command));
   return [...defaults.filter((r) => !overridden.has(r.command)), ...custom].slice(-MAX_RULES);
@@ -232,16 +321,17 @@ export function commandFor(event, rules, mac, context) {
     let ctx = null;
     for (let i = rules.length - 1; i >= 0; i -= 1) {
       const r = rules[i];
-      if (!matches(event, r.shortcut, mac)) continue;
-      if (r.when && !evaluate(r.when, (ctx ??= context()))) continue;
+      if (!matches(event, r.shortcut, mac) && !(r.withModifier && matches(event, r.withModifier, mac))) continue;
+      if (r.withModifier && !matches(event, shortcutIn(r, (ctx ??= context())), mac)) continue;
+      if (r.when && !evaluate(r.when, (ctx ??= context()), r.own)) continue;
       return r.command;
     }
     return null;
   }
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const r = rules[i];
-    if (r.when && !evaluate(r.when, context)) continue;
-    if (matches(event, r.shortcut, mac)) return r.command;
+    if (r.when && !evaluate(r.when, context, r.own)) continue;
+    if (matches(event, shortcutIn(r, context), mac)) return r.command;
   }
   return null;
 }
@@ -268,8 +358,8 @@ export function labelFor(command, rules, mac, context) {
   const claimed = new Set();
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const r = rules[i];
-    if (r.when && !evaluate(r.when, context)) continue;
-    const s = r.shortcut;
+    if (r.when && !evaluate(r.when, context, r.own)) continue;
+    const s = shortcutIn(r, context);
     const conflict = [s.key, s.metaKey || (s.modKey && mac), s.ctrlKey || (s.modKey && !mac), s.shiftKey, s.altKey].join("|");
     if (claimed.has(conflict)) continue;
     claimed.add(conflict);

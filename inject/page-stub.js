@@ -10,11 +10,12 @@
   };
   // A feed asked for (chrome.runtime.sendMessage({ url: ".../t3plus-<kind>.json" })) is
   // answered with the loader's copy, and the loader hears it was asked for: it publishes
-  // a fresh one when the copy is old.
+  // a fresh one when the copy is old, and not for a page that is hidden (its window
+  // minimized, hidden or covered: T3 turns throttling back on once the window is shown).
   const FEED = /\/t3plus-(bots|home|threads)\.json$/;
   const sendMessage = (message, callback) => {
     const kind = (FEED.exec(String(message && message.url)) || [])[1] || null;
-    if (kind) tell("ask", { kind });
+    if (kind) tell("ask", { kind, hidden: document.visibilityState === "hidden" });
     const text = kind ? (window.__t3plusFeeds || {})[kind] : null;
     const response = typeof text === "string" && text ? { ok: true, status: 200, text } : { ok: false, status: 404 };
     setTimeout(() => callback && callback(response), 0);

@@ -131,6 +131,8 @@ const app = createT3Plus({
         : null,
     // T3's keys for its thread shortcuts (the loader reads keybindings.json), kept to the open profile.
     threadKeybindings: () => window.__t3plusBoot?.keybindings ?? null,
+    // T3's version as the loader read it: which of T3's key rules apply (threadShortcuts.js newerT3).
+    t3Version: () => window.__t3plusBoot?.t3Version ?? null,
   }),
   version: chrome.runtime.getManifest?.().version,
   // After an update, what changed (once); every version's notes are in Settings → t3+ → Changelog too.

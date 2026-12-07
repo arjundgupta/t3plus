@@ -1,6 +1,8 @@
 import { HOVER_CARD_TITLE, parseRowProject } from "./bots.js";
 import { T3PLUS, T3_ATTRS, T3_SELECTORS } from "./config.js";
 import { createNameBook, fakeCode, fakeCommand, fakeIdentifier, fakeProse, isNeutral, isPlainBranch, projectInitials } from "./demoText.js";
+import { readRowTitle } from "./sidebar.js";
+import { newerT3 } from "./threadShortcuts.js";
 
 // Screenshot mode: a read-only cover over T3's visible text. Thread titles,
 // project names, branches, machine names and message text are swapped for
@@ -17,6 +19,8 @@ const SHOW_TEXT = 4;
 // editable, and is covered like the text around it.
 const NEVER_COVERED = `[${T3PLUS.ownedAttr}], [contenteditable]:not([contenteditable="false"]), .sr-only, script, style, textarea`;
 const TIMELINE_ROW = T3_SELECTORS.timelineRow;
+// A row's time or status, wherever an arranged row shows it, and the slot that holds them.
+const ROW_TIME = `${T3_SELECTORS.rowItemTime}, ${T3_SELECTORS.rowStatusSlot}`;
 
 export function createDemoMode(doc) {
   const book = createNameBook();
@@ -224,6 +228,7 @@ export function createDemoMode(doc) {
     (v) => v.replace(/^(\s*(?:New thread in|Project settings for|Cloned|Created) )(.+?)(\s*)$/, (_, a, name, z) => a + coverName(name, "project") + z),
     (v) => v.replace(/^(\s*From )(.+?)(\s*)$/, (_, a, name, z) => a + coverName(name, "machine") + z),
     (v) => v.replace(/^(\s*Started by an agent on )(.+?)( through a linked environment\.?\s*)$/, (_, a, name, z) => a + coverName(name, "machine") + z),
+    (v) => v.replace(/^(\s*.+? is not (?:signed in|set up) on )(?!this computer\s*$)(.+?)(\s*)$/, (_, a, name, z) => a + coverName(name, "machine") + z),
     (v) => v.replace(/^(\s*Worktree: )(.+?)(?: \((.+)\))?(\s*)$/, (_, a, tree, branch, z) => a + coverName(tree, "branch") + (branch ? ` (${coverName(branch, "branch")})` : "") + z),
   ];
   function phrase(value) {
@@ -265,6 +270,40 @@ export function createDemoMode(doc) {
   }
 
   // ---- Regions ----
+  /**
+   * What an item of a row's line is, told by its own markup (newer builds let any line hold any
+   * item), or null: a name ("project", "machine", "branch"), or T3's own words: "title" (covered
+   * on its own) and "time" (the time, the status in its place, or the slot holding them).
+   */
+  function rowItemKind(item) {
+    if (item.matches(T3_SELECTORS.rowDirTitle)) return "title";
+    if (item.matches(ROW_TIME)) return "time";
+    if (item.matches(T3_SELECTORS.rowItemProject)) return "project";
+    if (item.querySelector(T3_SELECTORS.rowItemMachineName)) return "machine";
+    return item.matches(T3_SELECTORS.rowItemBranch) ? "branch" : null;
+  }
+  const NAME_ITEMS = new Set(["project", "machine", "branch"]);
+
+  /**
+   * The project a row's label names after its title ("<title>, <status>, <project>"; T3 leaves
+   * out a status or a project the row has none of). A status word t3+ does not know (T3 in
+   * another language) is no part of it: the longest end of the label already seen as a
+   * project, else its last part.
+   */
+  function labelProjectName(label, title) {
+    const rest = title && label.startsWith(`${title}, `) ? label.slice(title.length + 2) : "";
+    const project = parseRowProject(label, title);
+    // A known status word went, or there was one part only: the project as it is. So too on
+    // builds up to 2026-11-16, which word every status in English, all known to t3+.
+    if (project !== rest || !rest.includes(", ") || newerT3(doc.defaultView?.__t3plusBoot?.t3Version) === false) return project;
+    const parts = rest.split(", ");
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const end = parts.slice(i).join(", ");
+      if (book.kindOf(end) === "project") return end;
+    }
+    return parts.at(-1);
+  }
+
   function sidebar(inner) {
     if (!inner) return;
     for (const row of inner.querySelectorAll(T3_SELECTORS.sidebarRow)) {
@@ -289,31 +328,54 @@ export function createDemoMode(doc) {
       }
       if (row.getAttribute("role") !== "button") continue;
       // Every row shape (card, slim, folder) shows its title in an aria-hidden [dir] span.
-      if (!row.hasAttribute(T3PLUS.botAttr)) eachText(row.querySelector(T3_SELECTORS.rowVisibleDirTitle) ?? row.querySelector(T3_SELECTORS.rowDirTitle), (n) => swap(n, named("title")));
+      const titleEl = row.querySelector(T3_SELECTORS.rowVisibleDirTitle) ?? row.querySelector(T3_SELECTORS.rowDirTitle);
+      if (!row.hasAttribute(T3PLUS.botAttr)) eachText(titleEl, (n) => swap(n, named("title")));
+      // The stand-in for the project the row's label names, after the title and status. The
+      // title as the sidebar reads it (its real text, not the copy T3 shimmers over a title it
+      // is writing anew).
+      const labelProject = () => {
+        const real = labelProjectName(row.getAttribute("aria-label") ?? "", readRowTitle(row, realText).title);
+        return real ? book.fake("project", real) : "";
+      };
       // Card rows keep their lines in a body; project-grouped rows hold them directly.
       const body = row.querySelector(T3_SELECTORS.cardRowBody) ?? row;
       const top = body.querySelector(T3_SELECTORS.rowTopLine);
-      const projectEl = top?.querySelector(T3_SELECTORS.rowLineProject);
+      // A card row arranged with the project's name on another line (newer builds) still
+      // names it, for the badge's letters. A badge shown without the name (a layout can hide
+      // it) takes the name in the row's label.
+      const projectEl = top ? (top.querySelector(T3_SELECTORS.rowLineProject) ?? body.querySelector(T3_SELECTORS.rowItemProject)) : null;
       eachText(projectEl, (n) => swap(n, named("project")));
-      const project = projectEl?.textContent ?? "";
+      const badges = top ? [...body.querySelectorAll(T3_SELECTORS.rowItemBadge)] : [];
+      const project = projectEl ? projectEl.textContent : (top?.querySelector("svg text, img") || badges.length) ? labelProject() : "";
       coverBadge(top?.querySelector(T3_SELECTORS.rowLineBadge), project);
-      // Any letter badge on the line (a draft's icon can come first).
+      // Any letter badge on the line (a draft's icon can come first), and the badge on
+      // another line (newer builds).
       coverSvgBadge(top, project);
+      for (const badge of badges) {
+        coverBadge(badge, project);
+        coverSvgBadge(badge, project);
+      }
+      // A machine, branch or project on a line above the meta line, or beside a folder row's
+      // title (newer builds), told by its markup. Every other item there is T3's own.
+      for (const item of body.querySelectorAll(T3_SELECTORS.rowLineItems)) {
+        const kind = rowItemKind(item);
+        if (NAME_ITEMS.has(kind)) swapWhole(item, named(kind));
+      }
       // A slim row (settled, snoozed) carries its project's badge in its one line;
-      // its project is named only in the row's label, after the title and status.
+      // its project is named only in the row's label.
       const slot = top ? null : row.querySelector(T3_SELECTORS.slimRowBadgeSlot);
       if (slot?.querySelector("svg text, img")) {
-        const titleEl = row.querySelector(T3_SELECTORS.rowVisibleDirTitle) ?? row.querySelector(T3_SELECTORS.rowDirTitle);
-        const real = parseRowProject(row.getAttribute("aria-label"), realText(titleEl).trim());
-        if (real) {
-          const stand = book.fake("project", real);
+        const stand = labelProject();
+        if (stand) {
           coverSvgBadge(slot, stand);
           coverBadge(slot.querySelector("img"), stand);
         }
       }
       const meta = body.querySelector(T3_SELECTORS.rowMetaLine);
       if (meta) {
-        // A leading icon means an environment (machine); otherwise a branch.
+        // A leading icon means an environment (machine); otherwise a branch. An item that
+        // tells what it is by its own markup (newer builds can put any item here) is that,
+        // whatever leads the line. The title and the time are skipped.
         const kind = meta.firstElementChild?.tagName?.toLowerCase() === "svg" ? "machine" : "branch";
         for (const child of meta.childNodes) {
           // A draft row puts the start of the unsent prompt here as bare text.
@@ -322,7 +384,8 @@ export function createDemoMode(doc) {
             continue;
           }
           if (child.nodeType !== 1 || child.getAttribute("aria-hidden") === "true" || child.tagName.toLowerCase() === "svg") continue;
-          swapWhole(child, named(kind));
+          const item = rowItemKind(child);
+          if (item !== "title" && item !== "time") swapWhole(child, named(item ?? kind));
         }
       }
     }
@@ -469,12 +532,13 @@ export function createDemoMode(doc) {
   /**
    * T3's composer controls: the machine it runs on ("Run on", "Run context: studio-mac,
    * Local checkout"), the workspace ("Current checkout", "New worktree", or a worktree's
-   * name) and the branch (a split name). T3's own words stay (named()).
+   * name) and the branch (a split name). T3's own words stay (named()), and so does the
+   * permissions control ("Full access"), which names nothing.
    */
   function runContexts(root) {
     for (const control of root.querySelectorAll(T3_SELECTORS.composerContextControl)) {
       const label = control.querySelector(T3_SELECTORS.composerLabel);
-      if (!label) continue;
+      if (!label || control.matches(T3_SELECTORS.composerPermissionsControl)) continue;
       const aria = control.getAttribute("aria-label") ?? "";
       const shortcut = control.getAttribute(T3_ATTRS.composerShortcut) ?? "";
       if (aria.startsWith("Branch: ")) {
@@ -578,6 +642,15 @@ export function createDemoMode(doc) {
       runContexts(area);
       coverGeneric(area);
     }
+  }
+
+  /**
+   * The titles of T3's notes over the chat ("Codex is not signed in on <machine>"). Not the
+   * rest of a note: an error or a provider's own message there may start like one of T3's name
+   * sentences ("Created ...", "From ..."), and PHRASES would take the rest of it for a name.
+   */
+  function banners() {
+    for (const title of doc.querySelectorAll(T3_SELECTORS.chatBannerTitle)) coverGeneric(title);
   }
 
   function timeline() {
@@ -720,6 +793,7 @@ export function createDemoMode(doc) {
       coverRegion("popups", popups);
       coverRegion("thread details", details);
       coverRegion("composer", composer);
+      coverRegion("banners", banners);
       coverRegion("timeline", timeline);
       coverRegion("command palette", palette);
       coverRegion("menus and dialogs", portals);

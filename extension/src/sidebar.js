@@ -64,6 +64,22 @@ export function scanSidebar(inner, { textOf = null } = {}) {
   return { threads, folders };
 }
 
+// While T3 writes a new title, newer builds lay a shimmering copy of it inside the title span
+// (T3_SELECTORS.rowTitleShimmer, aria-hidden): the span is still the title.
+const onlyHiddenChildren = (span) => [...span.children].every((child) => child.getAttribute("aria-hidden") === "true");
+
+/** A title span's own text, without the hidden copy in it (`text` reads an element's whole text). */
+function ownText(span, text) {
+  let value = text(span);
+  for (let child = span.lastElementChild; child; child = child.previousElementSibling) {
+    const inner = text(child);
+    // Not after the span's own text: its own text nodes as they are.
+    if (!value.endsWith(inner)) return [...span.childNodes].filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join("");
+    value = value.slice(0, value.length - inner.length);
+  }
+  return value;
+}
+
 /**
  * T3 renders the title twice: an sr-only copy (exact text) and an aria-hidden
  * visible span with a dir attribute. Returns both (visible one may be null
@@ -87,18 +103,20 @@ export function readRowTitle(row, textOf = null) {
   if (!titleEl) {
     // T3's project-grouped rows have no sr-only copy: the visible [dir] span is the title.
     const span = row.querySelector(T3_SELECTORS.rowDirTitle);
-    if (span && span.childElementCount === 0 && (!title || text(span) === title)) {
+    const value = span && onlyHiddenChildren(span) ? ownText(span, text) : null;
+    if (value !== null && (!title || value === title)) {
       titleEl = span;
-      title ||= text(span);
+      title ||= value;
     }
   }
   if (!titleEl && !title) {
     // T3 leaves dir off a title with no letter in it ("2025", only emoji): then the
     // title is the plain span the row's label ("<title>, <status>, <project>") starts with.
+    // Not the copy T3 shimmers over a title it is writing anew: the span it lies in.
     const label = row.getAttribute("aria-label") ?? "";
     for (const span of row.querySelectorAll("span")) {
-      if (span.childElementCount !== 0 || span.hasAttribute("role") || span.closest(`[${T3PLUS.ownedAttr}]`)) continue;
-      const value = text(span);
+      if (!onlyHiddenChildren(span) || span.hasAttribute("role") || span.closest(`[${T3PLUS.ownedAttr}], ${T3_SELECTORS.rowTitleShimmer}`)) continue;
+      const value = ownText(span, text);
       if (value.trim() && (label === value || label.startsWith(`${value}, `))) {
         titleEl = span;
         title = value;

@@ -111,8 +111,9 @@ test("activity numbers and the token series", () => {
   assert.equal(formatTokens(1500000000), "1.5B");
 });
 
-// T3's draft hero (ChatView.tsx): the overlay is centered (items-center) and the
-// composer stack holds the composer; the headline hangs above it.
+// T3's draft hero (ChatView.tsx): the overlay fills the pane (inset-0) and is centered
+// (items-center, builds up to 2026-11-16); the composer stack holds the composer; the
+// headline hangs above it. Docked, the overlay is DOCKED_OVERLAY instead.
 const HERO = `
   <div data-slot="sidebar-inner"><ul>
     <li data-thread-item="env1:a1"><div role="button" data-sidebar-row="env1:a1" aria-label="Fix login, billing"><span class="sr-only">Fix login</span>
@@ -160,8 +161,10 @@ test("app: four compact cards mount under the hero composer (and only there) and
   }
 });
 
+const DOCKED_OVERLAY = "pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-1.5 sm:pt-2";
+
 test("app: no widgets in a normal thread (composer docked at the bottom)", async () => {
-  const dom = createDom("/env1/a1", HERO.replace("flex items-center", "bottom-0 inset-x-0"));
+  const dom = createDom("/env1/a1", HERO.replace("pointer-events-none absolute inset-0 z-20 flex items-center", DOCKED_OVERLAY));
   const { app } = createApp(dom, undefined, { homeFeed: { readCache: async () => null, load: async () => null } });
   await app.start();
   app.watcher.flush();
@@ -497,7 +500,7 @@ test("leaving the new-thread page: the hero layout goes in the overlay's class w
   app.watcher.schedule = () => {
     checks += 1;
   };
-  overlay.classList.remove("items-center"); // T3 docks the composer: the first message sent
+  overlay.className = DOCKED_OVERLAY; // T3 docks the composer: the first message sent
   await new Promise((r) => setTimeout(r, 0)); // the observer's callback (a microtask), no check
   assert.equal(html.hasAttribute(T3PLUS.homeAttr), false, "the page attribute is gone at once");
   assert.equal(overlay.hasAttribute(T3PLUS.heroAttr), false);
@@ -511,7 +514,7 @@ test("leaving the new-thread page: the hero layout goes in the overlay's class w
 
 test("content.css: the new-thread centering keys on T3's own hero class on the canvas holding it, never on a page attribute alone", () => {
   const css = readFileSync(new URL("../src/styles/content.css", import.meta.url), "utf8");
-  const hero = '[data-chat-canvas]:has(> [data-chat-composer-overlay="true"][class~="items-center"])';
+  const hero = '[data-chat-canvas]:has(> [data-chat-composer-overlay="true"]:is([class~="items-center"], [class~="inset-0"]))';
   assert.ok(css.includes(`html[data-t3plus-widgets] ${hero} {`), "the room zeroed only on a canvas holding a hero");
   assert.ok(css.includes(`html[data-t3plus-widgets] ${hero} > aside[data-thread-details-panel="inline"]`), "and only that canvas's inline card hidden");
   assert.doesNotMatch(css, /html\[data-t3plus-home\] \[data-chat-canvas\]/, "no page-wide zero (it reached side chats and lingered on the thread the first message opened)");
@@ -519,9 +522,15 @@ test("content.css: the new-thread centering keys on T3's own hero class on the c
 });
 
 test("the glow follows T3's own slide of the composer (a Web Animation on its lane) every frame until it ends, then once more where it stopped", async () => {
-  const dom = createDom("/env1/a1", `<div data-workspace-area="conversation"></div><div data-chat-canvas><div class="chat-composer-lane"><div data-chat-composer-surface="true"></div></div></div>`);
+  // Newer builds give an empty timeline a lane of its own, before the composer's: not the one followed.
+  const dom = createDom(
+    "/env1/a1",
+    `<div data-workspace-area="conversation"></div><div data-chat-canvas><div class="chat-composer-lane pointer-events-none absolute inset-x-0 top-0" id="timeline-lane"></div>
+     <div data-chat-composer-overlay="true" class="${DOCKED_OVERLAY}"><div class="chat-composer-lane w-full"><div data-chat-composer-surface="true"></div></div></div></div>`,
+  );
   const doc = dom.window.document;
-  const lane = doc.querySelector(".chat-composer-lane");
+  doc.getElementById("timeline-lane").getAnimations = () => [];
+  const lane = doc.querySelector('[data-chat-composer-overlay="true"] > .chat-composer-lane');
   let finish;
   const animation = { playState: "running", pending: false, finished: new Promise((r) => (finish = r)) };
   lane.getAnimations = () => (animation.playState === "running" ? [animation] : []);

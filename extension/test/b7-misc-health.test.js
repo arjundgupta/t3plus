@@ -93,7 +93,8 @@ test("health: a thread page is /<env>/<thread>, as the rest of t3+ reads a route
 });
 
 test("health: a part missing past the grace period is reported with its feature; found again, it clears", () => {
-  const dom = createDom("/env1/thread1", `<div data-workspace-area="conversation"></div>`);
+  // A thread with messages: its list is a part (an empty thread shows none).
+  const dom = createDom("/env1/thread1", `<div data-workspace-area="conversation"><div data-timeline-row-id="m1"></div></div>`);
   let t = 0;
   const win = { performance: { now: () => t }, setTimeout: () => 1, clearTimeout: () => {} };
   const changes = [];
@@ -104,8 +105,48 @@ test("health: a part missing past the grace period is reported with its feature;
   assert.equal(problems.length, 1);
   assert.equal(problems[0].feature, "Glow, glass composer and centering");
   assert.deepEqual(problems[0].missing, ["composer card", "composer lane", "message list"]);
-  dom.window.document.body.innerHTML = `<div data-workspace-area="conversation"></div><div data-chat-composer-surface="true"></div><div class="chat-composer-lane"></div><div class="messages-timeline-scroll"></div>`;
+  dom.window.document.body.innerHTML = `<div data-workspace-area="conversation"></div><div data-chat-composer-surface="true"></div><div data-chat-composer-overlay="true"><div class="chat-composer-lane"></div></div><div class="messages-timeline-scroll"></div>`;
   t += MIN_GAP_MS; // looked at no more often than this
   assert.deepEqual(health.check(), []);
   assert.equal(changes.length, 2, "told once when it broke, once when it recovered");
+});
+
+/** The problems a page reports once its grace period is over. */
+function reported(path, html) {
+  const dom = createDom(path, html);
+  let t = 0;
+  const win = { performance: { now: () => t }, setTimeout: () => 1, clearTimeout: () => {} };
+  const health = createHealth({ win, doc: dom.window.document, routePath: () => path });
+  health.check();
+  t = GRACE_MS + 1;
+  return health.check();
+}
+
+test("health: an empty thread (its placeholder, no list) reports nothing; a list missing beside messages still is", () => {
+  const composer = `<div data-chat-composer-surface="true"></div><div data-chat-composer-overlay="true"><div class="chat-composer-lane"></div></div>`;
+  const empty = `<div data-workspace-area="conversation"><div class="flex h-full items-center justify-center"><p>Send a message to start the conversation.</p></div></div>${composer}`;
+  assert.deepEqual(reported("/env1/thread1", empty), []);
+  const renamed = `<div data-workspace-area="conversation"><div class="timeline-scroll"><div data-timeline-row-id="m1"></div></div></div>${composer}`;
+  assert.deepEqual(reported("/env1/thread1", renamed).map((p) => p.missing), [["message list"]]);
+});
+
+test("health: /usage is looked at only while T3 draws a chart with a line on it (its table for screen readers, with a provider's column)", () => {
+  // T3's UsageProviderChart.tsx: OLD's table is sr-only itself, NEW's sits in an sr-only div;
+  // a column for the period, one for each provider, and Total for more than one.
+  const head = (...cols) => `<caption>Daily cost by provider</caption><thead><tr>${cols.map((c) => `<th scope="col">${c}</th>`).join("")}</tr></thead><tbody></tbody>`;
+  const oldTable = (...cols) => `<table class="sr-only">${head(...cols)}</table>`;
+  const newTable = (...cols) => `<div class="sr-only"><table>${head(...cols)}</table></div>`;
+  const chart = '<svg role="img" aria-label="Daily cost by provider" viewBox="0 0 960 260" preserveAspectRatio="none"><path fill="none" stroke="currentColor" d="M0 0L960 0"></path></svg>';
+  const cases = [
+    ["no chart: the access prompt, the Limits view or an error", "<section><h2>Show agent usage?</h2><button>Allow</button></section>", []],
+    ["OLD, nothing in its window to plot", oldTable("Day"), []],
+    ["NEW, nothing in its window to plot (another language)", newTable("Tag"), []],
+    ["OLD, a provider's column and no chart", oldTable("Day", "Codex"), ["usage chart"]],
+    ["NEW, providers' columns and no chart", newTable("Tag", "Codex", "Claude", "Gesamt"), ["usage chart"]],
+    ["OLD with its chart", chart + oldTable("Day", "Codex"), []],
+    ["NEW with its chart", chart + newTable("Day", "Codex", "Claude", "Total"), []],
+  ];
+  for (const [name, html, missing] of cases) {
+    assert.deepEqual(reported("/usage", html).flatMap((p) => p.missing), missing, name);
+  }
 });

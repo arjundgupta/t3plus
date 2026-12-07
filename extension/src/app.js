@@ -457,6 +457,12 @@ export function createT3Plus(deps) {
     }
   }
 
+  /** A folder's name in a scan (its real one in screenshot mode), "" for none. */
+  const folderTitleIn = (scan, key) => {
+    const row = scan.folders.get(key)?.row;
+    return row ? ((demo.active ? demo.realText(folderName(row)) : folderName(row).textContent) ?? "").trim() : "";
+  };
+
   function syncSidebar() {
     const inner = findSidebarInner(doc);
     lastInner = inner;
@@ -484,7 +490,13 @@ export function createT3Plus(deps) {
     }
     const { sidebar } = state.settings;
 
-    const bots = sidebar.bots ? classifyBots(scan, DEFAULT_BOT_MARKER, state.manualBots, sidebar.botsDefault) : [];
+    // Each folder's name read once a check, and only for a row whose label it tells apart.
+    const titles = new Map();
+    const folderTitle = (key) => {
+      if (!titles.has(key)) titles.set(key, folderTitleIn(scan, key));
+      return titles.get(key);
+    };
+    const bots = sidebar.bots ? classifyBots(scan, DEFAULT_BOT_MARKER, state.manualBots, sidebar.botsDefault, folderTitle) : [];
     // A bot wears its project's color (the badge T3 draws for the project) unless one was picked for it.
     projectColors(scan, bots);
     followBots(bots);
@@ -624,7 +636,7 @@ export function createT3Plus(deps) {
     let bots = [];
     function draw(scan, profile, sidebar) {
       const profiles = profile ? deps.profiles.state : null;
-      const folderTitles = new Map([...scan.folders].map(([key, { row }]) => [key, ((demo.active ? demo.realText(folderName(row)) : folderName(row).textContent) ?? "").trim()]));
+      const folderTitles = new Map([...scan.folders.keys()].map((key) => [key, folderTitleIn(scan, key)]));
       const made = [
         scan.threads.map((t) => `${t.key}|${t.ariaLabel}|${t.parent ?? ""}|${t.current ? 1 : 0}`).join("\n"),
         [...folderTitles].map(([key, title]) => `${key}|${title}`).join("\n"), // a renamed project too
@@ -806,9 +818,10 @@ export function createT3Plus(deps) {
   // leaves that room alone: the composer is centered on the chat column, never on the
   // pane while the messages keep T3's room (it sat off to one side of them). The glow
   // follows the composer wherever T3 puts it.
-  /** An earlier t3+ build gave the composer's lane its own room: taken off, so T3's layout holds. */
+  /** An earlier t3+ build gave the composer's lane its own room: taken off, so T3's layout holds.
+   *  Every lane: only what t3+ wrote is taken off. */
   function clearLaneOverrides() {
-    for (const lane of doc.querySelectorAll(T3_SELECTORS.composerLane)) {
+    for (const lane of doc.querySelectorAll(`.${T3_CLASSES.composerLane}`)) {
       lane.removeAttribute("data-t3plus-lane-slide");
       // Only the zero it wrote: T3 keeps its own room on the chat canvas, not on the lane.
       if (lane.style.getPropertyValue("--chat-lane-inset-end").trim() === "0px") lane.style.removeProperty("--chat-lane-inset-end");
@@ -1075,10 +1088,11 @@ export function createT3Plus(deps) {
   /** The charts' pixel size (CSS px): the backdrop's dither cell. */
   const ditherCell = () => DITHER_CELL_CSS[state.settings.composerGradient.ditherSize] ?? DITHER_CELL_CSS.medium;
 
-  /** T3's draft hero: the composer overlay is centered (items-center) instead of docked at the bottom. */
+  /** T3's draft hero: the composer overlay fills the pane (T3 centers the composer in it)
+   *  instead of being docked at the bottom. */
   function findHero() {
     const overlay = doc.querySelector(T3_SELECTORS.composerOverlay);
-    if (!overlay || !overlay.classList.contains(T3_CLASSES.centered)) return null;
+    if (!overlay || !overlay.matches(T3_SELECTORS.heroOverlay)) return null;
     const stack = overlay.querySelector(T3_SELECTORS.composerStack);
     return stack ? { overlay, stack } : null;
   }
@@ -1204,7 +1218,7 @@ export function createT3Plus(deps) {
   function onLaneStyle(records) {
     let canvasMoved = false;
     for (const { target } of records) {
-      if (target === heroOverlay && !target.classList.contains(T3_CLASSES.centered)) leaveHero();
+      if (target === heroOverlay && !target.matches(T3_SELECTORS.heroOverlay)) leaveHero();
       else if (target.matches?.(T3_SELECTORS.chatCanvas)) canvasMoved = true;
     }
     if (canvasMoved && !stopped) timed("dither", () => syncDither(true));
@@ -1215,7 +1229,7 @@ export function createT3Plus(deps) {
     if (!MO) return;
     const canvases = [...doc.querySelectorAll(T3_SELECTORS.chatCanvas)];
     // The composer overlay's class says whether this is the new-thread hero
-    // (items-center). Only its class: t3+ writes the overlay's own padding.
+    // (heroOverlay). Only its class: t3+ writes the overlay's own padding.
     const overlays = [...doc.querySelectorAll(T3_SELECTORS.composerOverlay)];
     const wanted = new Set([...canvases, ...overlays]);
     if (wanted.size === styleWatched.size && [...wanted].every((el) => styleWatched.has(el))) return;

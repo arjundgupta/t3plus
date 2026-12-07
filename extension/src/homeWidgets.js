@@ -2,7 +2,7 @@ import { T3PLUS } from "./config.js";
 import { createTooltip, TOOLTIP_ID } from "./homeTooltip.js";
 import { createBuilder } from "./dom.js";
 import { createDitherCanvas } from "./ditherChart.js";
-import { dailyActivity, formatPercent, formatTokens, formatUsd, formatUsdExact, hasPool, heatmap, poolModel, tokenDaily, tokenSeries } from "./homeData.js";
+import { dailyActivity, formatPercent, formatTokens, formatUsd, formatUsdExact, hasPool, heatmap, poolModel, tokenDaily, tokenSeries, usageAccessNote } from "./homeData.js";
 
 // Home widgets under T3's new-thread composer: four compact cards in a 2x2
 // grid, exactly as wide as T3's composer.
@@ -418,7 +418,11 @@ export function createHomeView(doc, { variant = "home" } = {}) {
   function usageCard(feed, now) {
     if (!feed) return card("usage", "Usage", "chart", null, [empty("Waiting for the home feed…")]);
     const { days, series, month } = tokenSeries(feed, now, 14);
-    if (!series.length) return card("usage", "Usage", "chart", null, [empty("No usage recorded in the last two weeks.")]);
+    // T3 reads no usage of a provider until you allow it: said here, or its new days read as none.
+    const access = usageAccessNote(feed);
+    const names = access ? feed.usageAccess.map((p) => PROVIDER_LABELS[p] ?? p) : [];
+    const accessTitle = access ? `T3 reads no ${names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names.at(-1)}` : names[0]} usage until you allow it` : null;
+    if (!series.length) return card("usage", "Usage", "chart", null, [h("p", { class: "t3plus-w-empty", text: access ? `${access}.` : "No usage recorded in the last two weeks.", title: accessTitle })]);
     const W = 300;
     const H = 72;
     const max = Math.max(1, ...series.flatMap((s) => s.values));
@@ -482,6 +486,7 @@ export function createHomeView(doc, { variant = "home" } = {}) {
       return el;
     };
     return card("usage", "Usage", "chart", [h("span", { class: "t3plus-w-muted", text: `${formatUsd(totalCost)} this month` })], [
+      access ? h("div", { class: "t3plus-w-stale t3plus-w-access", text: access, title: accessTitle }) : null,
       h("div", { class: "t3plus-w-usage-plot" }, [
         h("div", { class: "t3plus-w-yaxis" }, [h("span", { text: formatTokens(max) }), h("span", { text: "0" })]),
         usagePlot,

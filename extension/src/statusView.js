@@ -4,15 +4,18 @@
 // T3's own list, which stays in the page (hidden) and keeps working as before.
 //
 // Two sources. T3's list itself, for the rows it shows (its status words are the
-// latest), and the thread feed (t3plus-threads.json, published by the desktop loader
-// from T3's database) for the rest: a collapsed folder's threads are not in T3's list
-// at all. Without the feed (the Chrome extension), the view groups the rows T3 shows.
+// latest; its status icons where T3 words them in another language), and the thread feed
+// (t3plus-threads.json, published by the desktop loader from T3's database) for the rest:
+// a collapsed folder's threads are not in T3's list at all, and a row whose status t3+
+// cannot read keeps the feed's. Without the feed (the Chrome extension), the view groups
+// the rows T3 shows.
 
-import { STORAGE_KEYS, T3PLUS } from "./config.js";
+import { STORAGE_KEYS, T3_SELECTORS, T3PLUS } from "./config.js";
 import { CONFIG_LIMITS, THREADS_FEED_ENDPOINT } from "./hosts.js";
 import { createStampedStore } from "./settings.js";
+import { newerT3 } from "./threadShortcuts.js";
 
-/** T3's status word on a row -> the status here. */
+/** T3's status word on a row -> the status here (null: a word that hides the status). */
 const STATUS_BY_WORD = new Map([
   ["Approval", "approval"],
   ["Input", "input"],
@@ -25,7 +28,28 @@ const STATUS_BY_WORD = new Map([
   ["Working", "working"],
   ["Waiting", "waiting"],
   ["Done", "done"],
+  // Newer builds, in place of a run's status while its machine is not connected. T3 shows
+  // them only while the run is under way or held (resolveThreadConnectionStatus): still working.
+  ["Connecting", "working"],
+  ["Reconnecting", "working"],
+  ["Offline", "working"],
+  // Newer builds, in place of any status while a change made offline waits to sync.
+  ["Pending", null],
 ]);
+// The words newer builds added count only with a project after them: a project can be named
+// "Offline", and an idle thread in it was read as working (older builds never show these
+// words). A thread with no project shows its status last: readRowStatus reads it by its icon.
+const NEWER_WORDS = new Set(["Connecting", "Reconnecting", "Offline", "Pending"]);
+// Builds up to 2026-11-16 never show them: there such a word starts a project's name. Told by
+// T3's version as the loader read it (unknown: the newer rules), once for each version.
+let newerWords = { version: undefined, shown: true };
+function newerWordsShown() {
+  const version = globalThis.__t3plusBoot?.t3Version ?? null;
+  if (newerWords.version !== version) newerWords = { version, shown: newerT3(version) !== false };
+  return newerWords.shown;
+}
+/** T3's status icons (T3_SELECTORS.rowStatusIcons) -> the status here. */
+const STATUS_BY_ICON = Object.entries(T3_SELECTORS.rowStatusIcons).map(([icon, selector]) => [selector, icon === "connection" ? "working" : icon]);
 // "goal": T3's "Working" while the thread pursues an active goal (it labels the row "Goal").
 export const STATUSES = Object.freeze(["approval", "input", "request", "limited", "failed", "woke", "preparing", "working", "goal", "waiting", "done", "idle"]);
 const KNOWN = new Set(STATUSES);
@@ -84,23 +108,110 @@ export const BOT_STATUS = Object.freeze({
 export const STATUS_BOT_COLORS = Object.freeze(Object.fromEntries(Object.entries(BOT_STATUS).map(([status, face]) => [status, BOT_STATUS_COLORS[face]])));
 
 
-/** Whether `word` is one of T3's row status words. */
+/** Whether `word` is one of T3's row status words (or "Pending", which T3 shows in a status's place). */
 export const isRowStatusWord = (word) => STATUS_BY_WORD.has(word);
 
 /**
  * T3's own status word on a row ("Input", "Approval", "Working", ...), from its aria-label
  * ("<title>, <word>, <project>": Sidebar.logic.ts resolveSidebarRowAccessibility), or ""
- * when it shows none. Read here alone, from one table: the view's statuses and the bot
- * faces' (bots.js) were two tables to keep in step.
+ * when it shows none t3+ knows. Read here alone, from one table: the view's statuses and the
+ * bot faces' (bots.js) were two tables to keep in step.
  */
 export function rowStatusWord(ariaLabel, title) {
   if (typeof ariaLabel !== "string" || typeof title !== "string" || !ariaLabel.startsWith(`${title}, `)) return "";
-  const word = ariaLabel.slice(title.length + 2).split(", ")[0];
-  return isRowStatusWord(word) ? word : "";
+  const [word, ...after] = ariaLabel.slice(title.length + 2).split(", ");
+  return isRowStatusWord(word) && (!NEWER_WORDS.has(word) || (after.length > 0 && newerWordsShown())) ? word : "";
 }
 
-/** The status a T3 row shows, "idle" for none. */
+/** The status a T3 row's label shows, "idle" for none (and for "Pending", which says none). */
 export const rowStatus = (ariaLabel, title) => STATUS_BY_WORD.get(rowStatusWord(ariaLabel, title)) ?? "idle";
+
+// A row's status icon, read once for each label the row has: T3 relabels a row whenever its
+// status changes, and every check reads every row.
+const iconRead = new WeakMap(); // row -> { label, status, project (the name it shows, once read) }
+
+/**
+ * The status a row's icon shows (the same in every language), null when it shows none, or
+ * undefined when it shows one t3+ does not know.
+ */
+function rowIconStatus(row, label) {
+  if (!row?.querySelectorAll) return null;
+  const was = iconRead.get(row);
+  if (was && was.label === label) return was.status;
+  let status = null;
+  for (const icon of row.querySelectorAll(T3_SELECTORS.rowStatusIcon)) {
+    if (icon.closest(`[${T3PLUS.ownedAttr}]`)) continue;
+    status = STATUS_BY_ICON.find(([selector]) => icon.matches(selector))?.[1];
+    if (status) break;
+  }
+  // A row being dragged shows where it would go in its status's place: not kept, so the row
+  // is read again once its status is back (its label stays the same).
+  if (!row.querySelector(T3_SELECTORS.rowDropBadge)) iconRead.set(row, { label, status });
+  return status;
+}
+
+/** The project name a row shows itself (null: none), read once for each label. */
+function rowProjectName(row, label) {
+  if (!row?.querySelectorAll) return null;
+  const was = iconRead.get(row);
+  if (was && was.label === label && was.project !== undefined) return was.project;
+  const el = [...row.querySelectorAll(T3_SELECTORS.rowItemProject)].find((e) => !e.closest(`[${T3PLUS.ownedAttr}]`));
+  const project = el?.textContent || null;
+  if (was && was.label === label) was.project = project;
+  return project;
+}
+
+/**
+ * Whether a row's label holds a word in a status's place that t3+ cannot read, with no icon:
+ * T3 in another language words "Pending" (a change made offline waiting to sync) in that
+ * language, and shows no icon for it. A label is "<title>, <word>, <project>", or without a
+ * status "<title>, <project>": told apart only where the project's name is known (`project`,
+ * the name of the folder the row is in, or the name the row shows). Else it is no status.
+ * `project` may be a function that reads the folder's name: called only for a label that
+ * needs it.
+ */
+function hidesStatus(thread, project) {
+  const { ariaLabel: label, title } = thread ?? {};
+  if (typeof label !== "string" || typeof title !== "string" || !label.startsWith(`${title}, `)) return false;
+  const rest = label.slice(title.length + 2);
+  // One part after the title is the project's name, or a word with no project after it: no status either way.
+  if (!rest.includes(", ")) return false;
+  // null: that name does not tell (none, or not the one the label ends with).
+  const by = (name) => (!name ? null : rest === name ? false : rest.endsWith(`, ${name}`) ? true : null);
+  return by(typeof project === "function" ? project() : project) ?? by(rowProjectName(thread.row, label)) ?? false;
+}
+
+// The status each thread's row last showed that t3+ could read, for a row that shows one it
+// cannot ("Pending"): kept rather than read as idle.
+const lastShown = new Map(); // thread key -> status
+const LAST_SHOWN_LIMIT = 1000;
+function remember(key, status) {
+  if (typeof key !== "string" || lastShown.get(key) === status) return;
+  lastShown.delete(key);
+  lastShown.set(key, status);
+  if (lastShown.size > LAST_SHOWN_LIMIT) lastShown.delete(lastShown.keys().next().value);
+}
+
+/**
+ * The status a row shows (sidebar.js scanSidebar's thread: { key, row, ariaLabel, title }):
+ * its word, else its status icon (T3 in another language words its labels in that language),
+ * else "idle". A row whose status t3+ cannot read ("Pending" while a change made offline waits
+ * to sync, in any language, or an icon it does not know) keeps `fallback` (the thread feed's
+ * status), else the status it last showed. An icon tells a run setting up or after a goal from
+ * one working no more than its color does: `fallback` says which, when it is one of those.
+ * `project`: the name of the folder the row is in, if known, or a function that reads it
+ * (hidesStatus). `note` false: the status read is not kept as the one the row last showed
+ * (lastShown), so the read changes nothing a later read of the row falls back on.
+ */
+export function readRowStatus(thread, fallback = null, project = null, note = true) {
+  const word = rowStatusWord(thread?.ariaLabel, thread?.title);
+  let status = word ? STATUS_BY_WORD.get(word) : rowIconStatus(thread?.row, thread?.ariaLabel);
+  if (status === null && !word) status = hidesStatus(thread, project) ? undefined : "idle";
+  if (!word && status === "working" && (fallback === "preparing" || fallback === "goal")) status = fallback;
+  if (!status) return fallback ?? lastShown.get(thread?.key) ?? "idle";
+  if (note) remember(thread?.key, status);
+  return status;
+}
 
 // ---------- Which view, and what is folded ----------
 
@@ -119,15 +230,25 @@ export function createViewStore(area, changedEvent) {
 
 // ---------- The thread feed ----------
 
-const ID = /^[^\s:]{1,200}$/;
+const ID = /^[^\s:]{1,200}$/; // a project's id
+// A thread's id. T3's server names the threads it makes itself with colons: "mcp:<uuid>" (an
+// agent launched it), "thread:project:<project>:<uuid>", "thread:import:<hex>" (moved here).
+const THREAD_ID = /^\S{1,200}$/;
+// "<environment>:<thread>", as T3's rows are keyed: an environment's id has no colon, and T3
+// splits a key at its first one.
+const THREAD_KEY = /^[^\s:]{1,64}:\S{1,200}$/;
 const MAX_FEED_THREADS = 400;
 const short = (value, max) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "");
 
 /**
  * t3plus-threads.json: { version: 1, generatedAt, environmentId,
- *   threads: [{ id, project, title, status, goal?, at }], projects: { id: { title, keys: [folder key, ...] } } }
+ *   threads: [{ id, project, title, status, goal?, continuesAs?, at }], projects: { id: { title, keys: [folder key, ...] } } }
  * goal: true on a "working" thread is T3's "Goal" (status "goal" here). A flag beside the
  * status, not a status of its own: a reader that does not know it still shows "Working".
+ * continuesAs (T3 0.1.14 on): the key of the thread a copy moved to another environment
+ * continues as ("<environment>:<thread>"); T3 lists the copy only where it cannot list that one.
+ * A thread's id may have colons (THREAD_ID): the desktop loader publishes such threads on T3
+ * 0.1.14's rules only, as t3+ read none before.
  * @returns {{ environmentId: string, threads: object[], projects: Map<string, { title: string, keys: string[] }> } | null}
  */
 export function parseThreadsFeedText(text) {
@@ -147,15 +268,17 @@ export function parseThreadsFeedText(text) {
   }
   const threads = [];
   for (const t of raw.threads.slice(0, MAX_FEED_THREADS)) {
-    if (!t || typeof t !== "object" || !ID.test(t.id ?? "") || !KNOWN.has(t.status)) continue;
+    if (!t || typeof t !== "object" || !THREAD_ID.test(t.id ?? "") || !KNOWN.has(t.status)) continue;
     const at = Date.parse(t.at ?? "");
-    threads.push({
+    const thread = {
       key: `${raw.environmentId}:${t.id}`,
       project: typeof t.project === "string" && projects.has(t.project) ? t.project : null,
       title: short(t.title, 120),
       status: t.status === "working" && t.goal === true ? "goal" : t.status,
       at: Number.isFinite(at) ? at : null,
-    });
+    };
+    if (typeof t.continuesAs === "string" && THREAD_KEY.test(t.continuesAs)) thread.continuesAs = t.continuesAs;
+    threads.push(thread);
   }
   return { environmentId: raw.environmentId, threads, projects };
 }
@@ -214,7 +337,14 @@ export function buildStatusModel({ scan, feed = null, folderTitles = new Map(), 
     const byLower = new Map();
     for (const key of folderTitles.keys()) if (!byLower.has(key.toLowerCase())) byLower.set(key.toLowerCase(), key);
     const projectFolders = new Map(); // project id -> folder key, once per project
+    // The threads listed (T3's rows, its shelves' too, and the feed's): a copy a moved thread
+    // left is left out where the thread it continues as is one of them, as T3 leaves it out.
+    let listed = null;
     for (const t of feed.threads) {
+      if (t.continuesAs) {
+        listed ??= new Set([...feed.threads.map((f) => f.key), ...(scan?.threads ?? []).map((s) => s.key)]);
+        if (listed.has(t.continuesAs)) continue;
+      }
       const project = t.project ? feed.projects.get(t.project) : null;
       if (t.project && !projectFolders.has(t.project)) projectFolders.set(t.project, folderFor(project, folderTitles, byLower));
       const folderKey = t.project ? projectFolders.get(t.project) : null;
@@ -239,7 +369,8 @@ export function buildStatusModel({ scan, feed = null, folderTitles = new Map(), 
     rows.set(thread.key, {
       key: thread.key,
       title: thread.title || before?.title || "",
-      status: rowStatus(thread.ariaLabel, thread.title),
+      // What the row shows, where t3+ can read it; else what the feed says.
+      status: readRowStatus(thread, before?.status ?? null, (folderKey && folderTitles.get(folderKey)) || null),
       at: before?.at ?? null,
       folderKey,
       project: (folderKey && folderTitles.get(folderKey)) || before?.project || "",

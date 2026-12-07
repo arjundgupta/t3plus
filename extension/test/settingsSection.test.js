@@ -146,7 +146,7 @@ test("the t3+ entry takes T3's role and tab stop from Appearance (keyboard reach
   app2.stop();
 
   const css = readFileSync(new URL("../src/styles/content.css", import.meta.url), "utf8");
-  assert.match(css, /\[data-t3plus-settings-hide="actions"\] > :not\(\[aria-label="Close"\]\)\s*\{\s*display: none !important;/, "Restore device defaults & co. hide; Close stays");
+  assert.match(css, /\[data-t3plus-settings-hide="actions"\] > :not\(\[aria-label="Close"\]\):not\(:last-child\)\s*\{\s*display: none !important;/, "Restore device defaults & co. hide; Close stays (by its label, or last in any language)");
   assert.match(css, /\[data-t3plus-settings-hide="sections"\] > :not\(#t3plus-appearance\)\s*\{\s*display: none !important;/, "T3's sections hide; the panel stays");
 });
 

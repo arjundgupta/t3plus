@@ -128,5 +128,7 @@ export function threadProjectColor(scan, thread) {
   // badge in its one line: without reading it, a bot changed color when it settled.
   const host = folderRow ?? thread.row?.querySelector?.(T3_SELECTORS.cardRowTopLine) ?? thread.row?.querySelector?.(T3_SELECTORS.slimRowBadgeSlot);
   if (!host) return null;
-  return badgeColor(host.querySelector(T3_SELECTORS.projectBadge));
+  // A card arranged with its project's icon on another line (newer builds): the badge there.
+  const card = folderRow ? null : thread.row?.querySelector?.(T3_SELECTORS.cardRowBody);
+  return badgeColor(host.querySelector(T3_SELECTORS.projectBadge) ?? card?.querySelector(T3_SELECTORS.rowItemBadge) ?? null);
 }
