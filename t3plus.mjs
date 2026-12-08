@@ -10,7 +10,7 @@
 // EnableNodeCliInspectArguments fuse): there T3 runs with Chromium's DevTools port on 127.0.0.1,
 // and a process of t3+'s own (inject/cdp-host.mjs) loads t3+ into the app's page through it.
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -249,9 +249,26 @@ function report(result) {
 }
 const lineAfter = (h, word, since) => [...(h?.log ?? [])].reverse().find((l) => l.slice(0, 24) >= since && l.includes(` ${word}: `)) ?? null;
 const answer = (line, word) => line.slice(line.indexOf(` ${word}: `) + word.length + 3);
-async function hostOn(app, devtools) {
+/**
+ * The environment a host runs in: this one, less what marks an agent session it may have been
+ * started from (an `on` typed in an agent's shell): the host outlives that session.
+ */
+function hostEnv(env) {
+  const session = /^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_AGENT_SDK_VERSION|CLAUDE_PID|CLAUDE_EFFORT|AI_AGENT|T3CODE_THREAD_ID|T3CODE_DESKTOP_HOST_SCOPE)$/;
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !session.test(k)));
+}
+
+// `off` leaves this until the next `on` (see hostOff).
+const OFF_NOTE = join(HOME, "state", "off-asked");
+
+/**
+ * `on` on a newer T3. With `unlessOff` (autostart's watch, when the host is gone): nothing after an
+ * `off`, no host replaced, and the note kept; the host it starts checks for an `off` itself too.
+ */
+async function hostOn(app, devtools, { unlessOff = false } = {}) {
   const since = new Date().toISOString();
   const host = runningHost(app.pid);
+  if (unlessOff && (existsSync(OFF_NOTE) || host)) { console.log(host ? "app origin: devtools -> loaded already" : "app origin: devtools -> off"); return; }
   if (host) {
     // A new host loads every file anew (its own code, hub.js, the feeds, t3+'s version), as
     // main-loader.js does on older builds. The running one ends and leaves t3+ in the page,
@@ -265,13 +282,15 @@ async function hostOn(app, devtools) {
   // this script's: it lives as long as this T3 launch does.
   mkdirSync(join(HOME, "state"), { recursive: true });
   // `on` after an `off`: hosts that take over after a dropped connection load t3+ again.
-  rmSync(join(HOME, "state", "off-asked"), { force: true });
+  if (!unlessOff) rmSync(OFF_NOTE, { force: true });
   const outFile = join(HOME, "state", "cdp-host.out");
   const out = openSync(outFile, "a");
   // t3+'s data feeds run in the host and read T3's database with node:sqlite, which Node has
   // without a flag from 22.13 on. An older Node: T3's own runtime instead (its app runs as Node).
-  const own = hasSqlite() ? { runtime: process.execPath, env: process.env } : { runtime: app.binary, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } };
-  const child = spawn(own.runtime, [HOST_SCRIPT, "--pid", String(app.pid), "--port", String(devtools.port)], { detached: true, stdio: ["ignore", out, out], env: own.env });
+  const env = hostEnv(process.env);
+  const own = hasSqlite() ? { runtime: process.execPath, env } : { runtime: app.binary, env: { ...env, ELECTRON_RUN_AS_NODE: "1" } };
+  const hostArgs = [HOST_SCRIPT, "--pid", String(app.pid), "--port", String(devtools.port), ...(unlessOff ? ["--again", "0"] : [])];
+  const child = spawn(own.runtime, hostArgs, { detached: true, stdio: ["ignore", out, out], env: own.env });
   closeSync(out);
   child.unref();
   // This launch's host: the one started here, or one an `on` run at the same time (autostart's,
@@ -373,7 +392,7 @@ async function viaDevtools(app, cmd, args) {
   if (cmd === "off") return hostOff(app);
   const devtools = await findDevtools(app.pid);
   if (!devtools) throw new Error("T3 Code is running without its DevTools port, which this T3 build needs for t3+. Run: node ~/.t3plus/t3plus.mjs relaunch");
-  if (cmd === "on") return hostOn(app, devtools);
+  if (cmd === "on") return hostOn(app, devtools, { unlessOff: args.includes("--unless-off") });
   if (cmd === "status") {
     await withAppPage(devtools, async ({ cdp }) => {
       const { targetInfos = [] } = await cdp.send("Target.getTargets");

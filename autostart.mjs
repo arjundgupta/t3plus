@@ -7,12 +7,13 @@
 // opened, unless an agent is at work in it (config "relaunch": false turns that off).
 //   node ~/.t3plus/autostart.mjs [--force]
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { appProcesses, findDevtools, inspectorAllowed, startedAt } from "./inject/app.mjs";
+import { runningHost } from "./inject/cdp-host.mjs";
 
 const require = createRequire(import.meta.url);
 const HOME = join(homedir(), ".t3plus");
@@ -21,6 +22,14 @@ const LOG = join(STATE, "autostart.log");
 const MARK = join(STATE, "injected-app");
 // When autostart began a restart for t3+, until it sees it come through.
 const RESTARTED = join(STATE, "relaunched");
+// A launch t3+ could not load into (and said so): not tried again on the job's timer.
+const FAILED = join(STATE, "failed-app");
+/** Said once, and this launch not tried again until T3 starts anew (or --force). */
+function failed(id, message) {
+  try { writeFileSync(FAILED, id); } catch {}
+  notify(message);
+  process.exit(1);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (m) => appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`);
 const ps = (...args) => { try { return execFileSync("ps", args, { encoding: "utf8" }); } catch { return ""; } };
@@ -148,13 +157,18 @@ async function main() {
   try { if (statSync(LOG).size > 200_000) writeFileSync(LOG, ""); } catch {}
   const runtime = join(t3Home(), "userdata", "server-runtime.json");
   const force = process.argv.includes("--force");
-  let app = null;
-  for (let i = 0; i < 20 && !(app = theApp()); i += 1) await sleep(1000);
+  // Run by T3 starting (it rewrote the file just now), or by the job's timer: a watch over a launch
+  // that has t3+ already, which needs one look and no waiting.
+  const launching = force || (() => { try { return Date.now() - statSync(runtime).mtimeMs < 90_000; } catch { return false; } })();
+  let app = theApp();
+  for (let i = 0; launching && i < 20 && !app; i += 1) { await sleep(1000); app = theApp(); }
   if (!app) process.exit(0); // the app is not running (it quit, or something else touched the file)
   const id = identity(app.pid);
   let done = "";
   try { done = readFileSync(MARK, "utf8").trim(); } catch {}
-  if (done === id && !force) process.exit(0); // this launch already has t3+
+  if (done === id && !force) { await keepHost(app, id); process.exit(0); } // this launch has t3+
+  if (!launching) process.exit(0); // a launch autostart did not load: left to the launch's own run
+  if (!force && (() => { try { return readFileSync(FAILED, "utf8").trim() === id; } catch { return false; } })()) process.exit(0);
 
   let ready = false;
   for (let i = 0; i < 120 && !(ready = await backendReady(app.pid, runtime)); i += 1) {
@@ -163,8 +177,7 @@ async function main() {
   }
   if (!ready) {
     log(`app ${id}: backend never came up, giving up`);
-    notify("t3+ did not load: T3 Code's server never came up.");
-    process.exit(1);
+    failed(id, "t3+ did not load: T3 Code's server never came up.");
   }
 
   // Newer builds: in through T3's DevTools port, there only when T3 was started with it. So is a
@@ -198,8 +211,7 @@ async function main() {
     }
     const reason = explain(run.stderr || run.error?.message);
     log(`app ${id}: restarting with the DevTools port failed: ${reason}`);
-    notify(`t3+ did not load. ${reason} Details: ~/.t3plus/state/autostart.log`);
-    process.exit(1);
+    failed(id, `t3+ did not load. ${reason} Details: ~/.t3plus/state/autostart.log`);
   }
 
   // Tried for some minutes: an attempt takes seconds, or up to about 45 s while a busy app
@@ -223,8 +235,22 @@ async function main() {
   }
   const reason = explain(lastError);
   log(`app ${id}: could not load t3+ after ${attempt} attempts: ${reason}`);
-  notify(`t3+ did not load. ${reason} Details: ~/.t3plus/state/autostart.log`);
-  process.exit(1);
+  failed(id, `t3+ did not load. ${reason} Details: ~/.t3plus/state/autostart.log`);
+}
+
+/**
+ * The watch, on a newer T3: its host gone while T3 runs on (ended by something outside t3+), it
+ * is started again, unless `off` was run. Only when T3 has its DevTools port (no restart here).
+ */
+async function keepHost(app, id) {
+  if (inspectorAllowed(app.bundle) === true) return; // an older T3: t3+ runs inside T3 itself
+  if (existsSync(join(STATE, "off-asked")) || runningHost(app.pid)) return;
+  // A host of this launch that stopped on purpose (its connection kept closing): `on` starts one.
+  try { const last = JSON.parse(readFileSync(join(STATE, "cdp-host.json"), "utf8")); if (last?.appPid === app.pid && last.gaveUp) return; } catch {}
+  if (!(await findDevtools(app.pid))) return;
+  const run = spawnSync(process.execPath, [join(HOME, "t3plus.mjs"), "on", "--unless-off"], { encoding: "utf8", timeout: 60_000, env: process.env });
+  const said = (run.stdout || run.stderr || "").trim().split("\n").pop();
+  if (!/loaded already|-> off/.test(said)) log(`app ${id}: its t3+ host was gone; started again: ${said}`);
 }
 
 // Run as a script, not imported (the tests import the parts above).

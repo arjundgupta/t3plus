@@ -9,6 +9,12 @@ import { STORAGE_KEYS, T3PLUS } from "./config.js";
 
 export const WHATS_NEW = Object.freeze([
   {
+    version: "0.24.2",
+    notes: [
+      ["Comes back", "on newer T3 versions, t3+ returns within 20 seconds if it went away while T3 runs. Installed before this? Run the launch agent step of the install again."],
+    ],
+  },
+  {
     version: "0.24.1",
     notes: [
       ["Stays after sleep", "on newer T3 versions, t3+ no longer goes away when the Mac sleeps."],

@@ -37,6 +37,7 @@ Older T3 Code versions let t3+ in through their debugger, which t3+ opens for a 
 Newer T3 Code versions (0.1.14 and later) turned that off. There t3+ uses T3's DevTools port, which T3 opens only when it starts with it:
 
 - When you open T3 Code normally, t3+ restarts it once right away with the port on. You see it close and reopen.
+- If t3+ goes away while T3 keeps running, it comes back within 20 seconds, unless you turned it off. If you installed t3+ before 0.24.2, run step 3 again to get this.
 - Like quitting, the restart stops what T3 is running: agent turns and terminals. So t3+ does not restart T3 while an agent works. Run `node ~/.t3plus/t3plus.mjs relaunch` when it is done.
 - To turn the restart off, add `"relaunch": false` to `~/.t3plus/config.json` and run `node ~/.t3plus/t3plus.mjs relaunch` when you want t3+.
 - `node ~/.t3plus/t3plus.mjs launch` opens T3 Code with the port when it is not running.

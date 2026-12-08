@@ -482,6 +482,7 @@ async function main() {
   host = createCdpHost({ cdp, log, t3Version, createHub, createFeeds });
   const startedAt = new Date().toISOString();
   let ending = false;
+  let gaveUp = false;
   // Once it is ending, only its last word (no pid) is written: no later note says it still runs.
   const writeHostFile = (extra = {}) => {
     if (ending && extra.pid !== null) return;
@@ -498,7 +499,7 @@ async function main() {
     ending = true;
     log("host ends:", why);
     try { host.dispose(); } catch {}
-    writeHostFile({ pid: null, endedAt: new Date().toISOString() });
+    writeHostFile({ pid: null, endedAt: new Date().toISOString(), ...(gaveUp ? { gaveUp: true } : {}) });
     release();
     cdp.close();
     try { then?.(); } catch (e) { log("could not start a new host:", e?.message ?? e); }
@@ -515,7 +516,8 @@ async function main() {
     const next = Date.now() - Date.parse(startedAt) < 60_000 ? (again ?? 0) + 1 : 0;
     for (let i = 0; i < 60 && !ending && alive(appPid); i += 1) {
       if ((await devtoolsVersion(port)) && alive(appPid) && !ending) {
-        if (next > 3) return end(0, "the DevTools connection keeps closing; run on to load t3+ again");
+        // Said in its last host file too: autostart's watch does not start another then.
+        if (next > 3) { gaveUp = true; return end(0, "the DevTools connection keeps closing; run on to load t3+ again"); }
         return end(0, "the DevTools connection closed while T3 runs; a new host takes over", () => {
           const out = openSync(join(STATE, "cdp-host.out"), "a");
           const args = [...process.execArgv, process.argv[1], "--pid", String(appPid), "--port", String(port), "--again", String(next)];
