@@ -10,9 +10,9 @@
 // EnableNodeCliInspectArguments fuse): there T3 runs with Chromium's DevTools port on 127.0.0.1,
 // and a process of t3+'s own (inject/cdp-host.mjs) loads t3+ into the app's page through it.
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { appProcesses, findDevtools, inspectorAllowed, isHost, launchWithDevtools, relaunchWithDevtools } from "./inject/app.mjs";
 
@@ -264,6 +264,8 @@ async function hostOn(app, devtools) {
   // Its own process, outside the launch agent's group (launchd ends a job's group with it) and
   // this script's: it lives as long as this T3 launch does.
   mkdirSync(join(HOME, "state"), { recursive: true });
+  // `on` after an `off`: hosts that take over after a dropped connection load t3+ again.
+  rmSync(join(HOME, "state", "off-asked"), { force: true });
   const outFile = join(HOME, "state", "cdp-host.out");
   const out = openSync(outFile, "a");
   // t3+'s data feeds run in the host and read T3's database with node:sqlite, which Node has
@@ -311,6 +313,45 @@ async function withAppPage(devtools, fn) {
   }
 }
 
+/**
+ * `off` on a newer T3. Noted first, and kept until the next `on`: a host that lost its connection
+ * may be starting a new one right now, which then stays out. Each host found is ended; one that
+ * ended while its connection was gone leaves t3+ in the page, taken out of every window here.
+ */
+async function hostOff(app) {
+  const { REMOVE, OFF_FILE, connectCdp, appOriginOf } = await import("./inject/cdp-host.mjs");
+  mkdirSync(dirname(OFF_FILE), { recursive: true });
+  writeFileSync(OFF_FILE, String(Date.now()));
+  for (let quiet = 0; quiet < 5; ) {
+    const host = runningHost(app.pid);
+    if (!host) { quiet += 1; await sleep(300); continue; }
+    quiet = 0;
+    process.kill(host.pid, "SIGUSR2");
+    const until = Date.now() + 15_000;
+    while (isHost(host.pid) && Date.now() < until) await sleep(200);
+    if (isHost(host.pid)) { console.log("the t3+ host did not end"); return; }
+  }
+  let devtools = null;
+  for (const until = Date.now() + 20_000; !(devtools = await findDevtools(app.pid)) && Date.now() < until; ) await sleep(500);
+  if (!devtools) throw new Error("no t3+ host runs now, but T3 Code's DevTools port does not answer, so t3+ may still be in its window until that reloads. Run off again in a moment.");
+  const cdp = await connectCdp(devtools.ws);
+  try {
+    const { targetInfos = [] } = await cdp.send("Target.getTargets");
+    for (const target of targetInfos.filter((t) => t.type === "page" && appOriginOf(t.url))) {
+      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+      const evaluate = async (expression) => (await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)).result?.value;
+      if (await evaluate("window.__t3plusInjected === true || !!document.getElementById('t3plus-css')")) {
+        await evaluate(REMOVE);
+        await cdp.send("Page.reload", {}, sessionId);
+      }
+      await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+    }
+  } finally {
+    cdp.close();
+  }
+  console.log("disposed");
+}
+
 async function viaDevtools(app, cmd, args) {
   if (cmd === "relaunch") {
     if (await findDevtools(app.pid)) { console.log("T3 Code already runs with its DevTools port"); return; }
@@ -328,26 +369,11 @@ async function viaDevtools(app, cmd, args) {
     if (!devtools) throw new Error("T3 Code did not come back with its DevTools port");
     return hostOn(next, devtools);
   }
+  // Before the port is asked for: it may be down a moment (the Mac waking), with a host waiting on it.
+  if (cmd === "off") return hostOff(app);
   const devtools = await findDevtools(app.pid);
   if (!devtools) throw new Error("T3 Code is running without its DevTools port, which this T3 build needs for t3+. Run: node ~/.t3plus/t3plus.mjs relaunch");
   if (cmd === "on") return hostOn(app, devtools);
-  if (cmd === "off") {
-    const host = runningHost(app.pid);
-    if (host) {
-      process.kill(host.pid, "SIGUSR2");
-      const until = Date.now() + 15_000;
-      while (isHost(host.pid) && Date.now() < until) await sleep(200);
-      console.log(isHost(host.pid) ? "the t3+ host did not end" : "disposed");
-      return;
-    }
-    const { REMOVE } = await import("./inject/cdp-host.mjs");
-    await withAppPage(devtools, async ({ cdp, sessionId, evaluate }) => {
-      await evaluate(REMOVE);
-      await cdp.send("Page.reload", {}, sessionId);
-    });
-    console.log("disposed");
-    return;
-  }
   if (cmd === "status") {
     await withAppPage(devtools, async ({ cdp }) => {
       const { targetInfos = [] } = await cdp.send("Target.getTargets");

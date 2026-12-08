@@ -10,8 +10,8 @@
 // Signals: SIGTERM and SIGINT end it and leave the page as it is (t3plus.mjs on ends it so, then
 // starts a new host, which loads every file anew), SIGUSR2 takes t3+ out of the page and ends
 // (t3plus.mjs off), SIGHUP loads the page's files again and keeps this host's own code.
-import { execFileSync } from "node:child_process";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -406,6 +406,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--pid") out.pid = Number(argv[(i += 1)]);
     else if (argv[i] === "--port") out.port = Number(argv[(i += 1)]);
+    else if (argv[i] === "--again") out.again = Number(argv[(i += 1)]);
   }
   return out;
 }
@@ -446,7 +447,10 @@ export function takeLock(file = join(STATE, "cdp-host.lock")) {
 }
 
 async function main() {
-  const { pid: appPid, port } = parseArgs(process.argv.slice(2));
+  const { pid: appPid, port, again } = parseArgs(process.argv.slice(2));
+  // A host started by one whose connection dropped (--again): not after an `off` just now.
+  const takingOver = Number.isInteger(again);
+  if (takingOver && offAsked()) return;
   if (!Number.isInteger(appPid) || !Number.isInteger(port)) throw new Error("usage: cdp-host.mjs --pid <T3 pid> --port <DevTools port>");
   mkdirSync(STATE, { recursive: true });
   try { if (statSync(LOG_FILE).size > 200_000) writeFileSync(LOG_FILE, ""); } catch {}
@@ -489,7 +493,7 @@ async function main() {
   };
   host.status.write = () => writeHostFile();
   writeHostFile();
-  const end = (code, why) => {
+  const end = (code, why, then) => {
     if (ending) return;
     ending = true;
     log("host ends:", why);
@@ -497,19 +501,51 @@ async function main() {
     writeHostFile({ pid: null, endedAt: new Date().toISOString() });
     release();
     cdp.close();
+    try { then?.(); } catch (e) { log("could not start a new host:", e?.message ?? e); }
     setTimeout(() => process.exit(code), 100).unref();
   };
+  // The socket can drop while T3 runs on (the Mac going to sleep, say). A fresh host takes over
+  // once the port answers again (the same command, after this one let go of the lock), and t3+
+  // stays loaded. Only T3 quitting ends this launch's host. Counted in tries, not by the clock:
+  // a Mac asleep for hours would run any deadline out before the first check.
+  let dropped = false;
+  const lost = async () => {
+    dropped = true;
+    // Hosts that keep losing it within a minute of starting: stop after a few, `on` starts one again.
+    const next = Date.now() - Date.parse(startedAt) < 60_000 ? (again ?? 0) + 1 : 0;
+    for (let i = 0; i < 60 && !ending && alive(appPid); i += 1) {
+      if ((await devtoolsVersion(port)) && alive(appPid) && !ending) {
+        if (next > 3) return end(0, "the DevTools connection keeps closing; run on to load t3+ again");
+        return end(0, "the DevTools connection closed while T3 runs; a new host takes over", () => {
+          const out = openSync(join(STATE, "cdp-host.out"), "a");
+          const args = [...process.execArgv, process.argv[1], "--pid", String(appPid), "--port", String(port), "--again", String(next)];
+          spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: process.env }).unref();
+          closeSync(out);
+        });
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    end(0, "T3 closed");
+  };
   process.on("SIGHUP", () => { host.reinject().then((r) => { log("on:", r.join(", ") || "no app page"); writeHostFile(); }); });
-  process.on("SIGUSR2", () => { host.remove().finally(() => end(0, "off")); });
+  // `off`: with the connection gone, t3+ is left in the page for `off` to take out itself.
+  process.on("SIGUSR2", () => { if (dropped) end(0, "off"); else host.remove().finally(() => end(0, "off")); });
   process.on("SIGTERM", () => end(0, "SIGTERM"));
   process.on("SIGINT", () => end(0, "SIGINT"));
-  cdp.closed.then(() => end(0, "T3 closed"));
+  cdp.closed.then(lost);
   // The app's process gone without the socket closing first (a crash): checked now and then.
   setInterval(() => { if (!alive(appPid)) end(0, "T3 is gone"); }, 5000).unref();
+  if (takingOver && offAsked()) return end(0, "off");
   const results = await host.start();
   log("start:", results.join(", ") || "no app page yet");
   writeHostFile();
   // Kept alive by the DevTools socket until T3 quits.
+}
+
+/** `off` leaves a note until the next `on`: a host taking over after a dropped connection stays out. */
+export const OFF_FILE = join(STATE, "off-asked");
+function offAsked() {
+  return existsSync(OFF_FILE); // until the next `on`
 }
 
 /** The running app's version, from its bundle's Info.plist. */

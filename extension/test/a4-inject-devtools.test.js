@@ -371,6 +371,65 @@ test("on a newer T3: `on` loads t3+ through its DevTools port from a host of its
   assert.equal(signalled(w), false, "t3+ never sends SIGUSR1 to this build");
 });
 
+test("a DevTools connection that drops while T3 runs (the Mac asleep) gets a new host, and t3+ stays; a host that keeps losing it stops", async (t) => {
+  const w = world(t);
+  await startApp(w, { port: await freePort() });
+  assert.equal(cli(w, ["on"]).status, 0);
+  const backendPort = () => readFileSync(join(w.dir, `backend.${readFileSync(join(w.dir, "app.pid"), "utf8")}`), "utf8");
+  const drop = () => fetch(`http://127.0.0.1:${backendPort()}/test/drop-devtools`);
+  let host = hostFile(w);
+  for (let i = 1; i <= 3; i += 1) {
+    await drop();
+    const before = host.pid;
+    assert.ok(await until(() => { const h = hostFile(w); return h?.pid && h.pid !== before && h.injected?.length ? (host = h) : false; }, 10_000), `a new host after drop ${i}`);
+    assert.equal(alive(before), false);
+    assert.ok(alive(host.pid));
+    assert.equal(page(w, "window.__t3plusInjected"), true);
+  }
+  const log = () => readFileSync(join(w.t3plus, "state", "cdp-host.log"), "utf8");
+  assert.match(log(), /host ends: the DevTools connection closed while T3 runs; a new host takes over/);
+  // A fourth time within a minute of the last: it stops, and says how to start it again.
+  await drop();
+  assert.ok(await until(() => !alive(host.pid), 10_000), "the host ended");
+  await sleep(1000);
+  assert.equal(hostFile(w).pid, null, "no new host");
+  assert.match(log(), /host ends: the DevTools connection keeps closing; run on to load t3\+ again/);
+  assert.equal(signalled(w), false);
+});
+
+test("a dropped connection while the port is slow to come back: a new host once it does; `off` meanwhile takes t3+ out, and no host comes back until `on`", async (t) => {
+  const w = world(t);
+  await startApp(w, { port: await freePort() });
+  assert.equal(cli(w, ["on"]).status, 0);
+  const backendPort = () => readFileSync(join(w.dir, `backend.${readFileSync(join(w.dir, "app.pid"), "utf8")}`), "utf8");
+  const first = hostFile(w);
+  await fetch(`http://127.0.0.1:${backendPort()}/test/drop-devtools?3000`);
+  assert.ok(await until(() => { const h = hostFile(w); return h?.pid && h.pid !== first.pid && h.injected?.length; }, 15_000), "a new host after the port came back");
+  assert.equal(page(w, "window.__t3plusInjected"), true);
+  // Dropped again, and `off` while the host waits for the port: t3+ out, no host after it.
+  const second = hostFile(w);
+  await fetch(`http://127.0.0.1:${backendPort()}/test/drop-devtools?3000`);
+  await sleep(300);
+  assert.ok(alive(second.pid), "the host waits for the port");
+  // `off` now, its port not answering yet: it ends the waiting host, then cleans the page once it can.
+  const off = cli(w, ["off"]);
+  assert.equal(off.status, 0, off.stderr);
+  assert.equal(off.stdout, "disposed\n");
+  assert.ok(await until(() => { const s = page(w, "[window.__t3plusInjected ?? null, document.getElementById('t3plus-css') === null]"); return s[0] === null && s[1]; }, 5000), "a clean page");
+  await sleep(2500);
+  assert.equal(hostFile(w).pid, null, "no host came back");
+  assert.equal(page(w, "window.__t3plusInjected ?? null"), null);
+  // A host taking over after an `off`, however late, stays out; one that `on` starts loads t3+ again.
+  const app = Number(readFileSync(join(w.dir, "app.pid"), "utf8"));
+  const late = spawnSync(process.execPath, [join(w.t3plus, "inject", "cdp-host.mjs"), "--pid", String(app), "--port", String(second.port), "--again", "1"], { encoding: "utf8", env: w.env, timeout: 20_000 });
+  assert.equal(late.status, 0, late.stderr);
+  assert.equal(page(w, "window.__t3plusInjected ?? null"), null);
+  const on = cli(w, ["on"]);
+  assert.equal(on.status, 0, on.stderr);
+  assert.equal(on.stdout, "app origin: devtools -> 1:injected\n");
+  assert.equal(existsSync(join(w.t3plus, "state", "off-asked")), false);
+});
+
 test("two `on`s at once (autostart's and yours, say) both load t3+, through one new host", async (t) => {
   const w = world(t);
   await startApp(w, { port: await freePort() });

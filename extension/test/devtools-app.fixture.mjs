@@ -166,10 +166,11 @@ async function handle(ws, { id, method, params = {}, sessionId }) {
   }
 }
 const servers = [];
+let devtoolsDownUntil = 0;
 if (port) {
   const id = "b0f1c2d3";
   const http = createServer((req, res) => {
-    if (req.url !== "/json/version") { res.statusCode = 404; res.end(); return; }
+    if (req.url !== "/json/version" || Date.now() < devtoolsDownUntil) { res.statusCode = 404; res.end(); return; }
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ Browser: "Chrome/152.0.0.0", "User-Agent": "T3Code", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/${id}` }));
   });
@@ -187,6 +188,14 @@ if (port) {
 const backend = createServer((req, res) => {
   if (req.url === "/.well-known/t3/environment") { res.end(JSON.stringify({ environmentId: "env-test", label: "Test Mac", platform: { machine: "arm64" } })); return; }
   if (req.url === "/test/reload") { reload(); res.end("ok"); return; }
+  // As the Mac going to sleep does: every DevTools connection drops, the app and its port stay.
+  // ?<ms>: its port then answers nothing for that long, as while the Mac is still waking.
+  if (req.url.startsWith("/test/drop-devtools")) {
+    devtoolsDownUntil = Date.now() + (Number(req.url.split("?")[1]) || 0);
+    for (const s of servers) for (const ws of s.clients ?? []) { try { ws.terminate(); } catch {} }
+    res.end("ok");
+    return;
+  }
   if (req.url.startsWith("/test/frame-note?")) { frameNote(decodeURIComponent(req.url.slice(req.url.indexOf("?") + 1))); res.end("ok"); return; }
   res.statusCode = 404;
   res.end();
