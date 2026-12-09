@@ -120,3 +120,62 @@ test("desktop stub: the sample image and its light version come from the loader'
   assert.equal(getURL("assets/sample-spectrum-light.svg"), "data:image/svg+xml;base64,LIGHT");
   assert.equal(getURL("assets/other.png"), "");
 });
+
+test("desktop stub: what the loader hands the page later (window.__t3plusReceive) lands on the boot object it has now, and t3+ hears of it", () => {
+  const win = loadStub();
+  // Before t3+'s boot object and app exist (a late message): nothing set, nothing thrown.
+  win.__t3plusReceive({ kind: "keybindings", rules: [] });
+  win.__t3plusReceive({ kind: "update", info: { latest: "1.0.0", url: null } });
+  win.__t3plusReceive({ kind: "environment", env: { id: "env" } });
+  assert.equal(win.__t3plusBoot, undefined);
+
+  const heard = [];
+  win.__t3plusBoot = { keybindings: null }; // a re-injection's new one
+  win.__t3plusApp = { feedsUpdated: (kinds) => heard.push(["feeds", [...kinds]]), updateInfo: (info) => heard.push(["update", info]) };
+  win.__t3plusFeeds = { home: "old home", threads: "old threads" };
+  win.__t3plusReceive({ kind: "feeds", feeds: { threads: "new threads" } });
+  assert.deepEqual({ ...win.__t3plusFeeds }, { home: "old home", threads: "new threads" }, "merged into what the page holds");
+  const rules = [{ key: "mod+1", command: "thread.jump.1" }];
+  win.__t3plusReceive({ kind: "keybindings", rules });
+  assert.equal(win.__t3plusBoot.keybindings, rules);
+  win.__t3plusReceive({ kind: "update", info: { latest: "1.0.0", url: null } });
+  assert.deepEqual(win.__t3plusBoot.update, { latest: "1.0.0", url: null });
+  win.__t3plusReceive({ kind: "environment", env: { id: "env", label: "Mac", machine: "arm64" } });
+  assert.deepEqual(win.__t3plusBoot.environment, { id: "env", label: "Mac", machine: "arm64" });
+  assert.deepEqual(heard, [["feeds", ["threads"]], ["update", { latest: "1.0.0", url: null }]]);
+
+  delete win.__t3plusFeeds;
+  win.__t3plusApp = { feedsUpdated: () => { throw new Error("t3+ broke"); } };
+  win.__t3plusReceive({ kind: "feeds", feeds: { bots: "bots" } });
+  assert.deepEqual({ ...win.__t3plusFeeds }, { bots: "bots" }, "made again when gone; t3+'s error stays in t3+");
+  win.__t3plusReceive({ kind: "unknown" });
+  win.__t3plusReceive(null);
+  assert.deepEqual(Object.keys(win.__t3plusBoot), ["keybindings", "update", "environment"], "anything else is ignored");
+});
+
+test("desktop stub: notes go over the service's socket while one is open, else to the console as before", () => {
+  const win = loadStub();
+  const logged = [];
+  win.console.debug = (text) => logged.push(text);
+  const ask = () => win.chrome.runtime.sendMessage({ url: "https://feeds/t3plus-home.json" }, () => {});
+  const note = '[t3plus]{"what":"ask","kind":"home","hidden":false}';
+  ask();
+  assert.deepEqual(logged, [note], "no socket: a console line (the inspector route)");
+
+  const sent = [];
+  win.__t3plusSocket = { readyState: 1, send: (frame) => sent.push(frame) }; // set by the boot script, after the stub ran
+  ask();
+  win.__t3plusTell("health", { problems: [] });
+  assert.deepEqual(sent.map((f) => JSON.parse(f)), [{ type: "note", text: note }, { type: "note", text: '[t3plus]{"what":"health","problems":[]}' }]);
+  assert.equal(logged.length, 1, "and nothing in the console then");
+
+  for (const readyState of [0, 2, 3]) {
+    win.__t3plusSocket.readyState = readyState;
+    ask();
+  }
+  assert.equal(sent.length, 2, "a socket that is not open gets nothing");
+  assert.deepEqual(logged, [note, note, note, note]);
+
+  win.__t3plusSocket = { readyState: 1, send: () => { throw new Error("closing"); } };
+  assert.doesNotThrow(ask, "a failed send never reaches t3+");
+});

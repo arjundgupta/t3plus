@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { backendReady, explain, runUnderWay, t3Home } from "../../autostart.mjs";
+import { UNSUPPORTED, t3Home } from "../../inject/app.mjs";
+import { backendReady, explain } from "../../autostart.mjs";
+import { INSPECTOR_OFF, INSPECTOR_ON, sleep, until, world, writeAsar, writeBundle } from "./folder-world.mjs";
 
-// autostart.mjs, run by the launch agent at every T3 launch: its pieces, never its main part
-// (which would load t3+ into a running T3).
+// autostart.mjs, run by the launch agent at every T3 launch: its pieces, and the whole of it in
+// the folder world (folder-world.mjs), against stand-ins only.
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "t3plus-autostart-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -63,68 +64,125 @@ test("the app's backend is up once the server its runtime file names answers, an
   assert.equal(await backendReady(process.ppid, join(dir, "missing.json")), false);
 });
 
-test("whether an agent is at work in T3: a run under way in its database, read only; null when that cannot be told", (t) => {
-  const home = scratch(t);
-  assert.equal(runUnderWay(home), null, "no database");
-  mkdirSync(join(home, "userdata"));
-  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
-  t.after(() => db.close());
-  db.exec("CREATE TABLE other (x)");
-  assert.equal(runUnderWay(home), null, "a database without T3's runs");
-  db.exec("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)");
-  const add = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)");
-  for (const status of ["completed", "failed", "interrupted", "cancelled", "rolled_back", "queued"]) add.run(`run-${status}`, "thread-1", status);
-  assert.equal(runUnderWay(home), false, "runs that are over, or held in the queue");
-  // The runs T3 shows as active: setting up, starting, running, waiting on you.
-  for (const status of ["preparing", "starting", "running", "waiting"]) {
-    db.exec("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-now'");
-    add.run("run-now", "thread-2", status);
-    assert.equal(runUnderWay(home), true, status);
-  }
-});
-
-/** runUnderWay(home) in a Node of its own (started with `flags`): what it prints, also a moment later. */
-function underWayIn(t, home, flags = [], env = {}) {
-  const url = new URL("../../autostart.mjs", import.meta.url).href;
-  // Not autostart.mjs as the script (argv[1]): its main part must not run. Nor is there a `ps`.
-  const code = `const m = await import(${JSON.stringify(url)}); console.log(m.runUnderWay(${JSON.stringify(home)})); await new Promise((r) => setTimeout(r, 50));`;
-  return spawnSync(process.execPath, [...flags, "--input-type=module", "-e", code], { encoding: "utf8", env: { HOME: home, PATH: scratch(t), ...env } });
+// --- the whole of it, at a T3 launch, by T3 build ----------------------------------------------
+// It asks the service again every 2 s: here sooner.
+const autostart = (w, retryMs = 200) => w.run("autostart.mjs", [], { env: { T3PLUS_TEST_RETRY_MS: String(retryMs) } });
+const said = (w) => w.calls("osascript").map((c) => /^-e display notification "(.*)" with title "t3\+"$/.exec(c)?.[1] ?? c);
+const autostartLog = (w) => readFileSync(w.file("state/autostart.log"), "utf8");
+/** T3 opened anew: a new main process, which rewrites its runtime file. */
+async function launch(w) {
+  w.quitApp();
+  await w.openApp();
+  const runtime = join(w.t3Home, "userdata", "server-runtime.json");
+  utimesSync(runtime, new Date(), new Date());
 }
+const READY = "t3+ is ready. To load it into T3 Code, run: node ~/.t3plus/t3plus.mjs setup";
 
-test("reading T3's database prints no Node warning, also when autostart goes on afterwards", (t) => {
-  const home = scratch(t);
-  mkdirSync(join(home, "userdata"));
-  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
-  db.exec("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)");
-  db.close();
-  const run = underWayIn(t, home);
-  assert.equal(run.stdout, "false\n");
-  assert.equal(run.stderr, "");
+test("autostart, newer T3: the service builds t3+'s frontend for this app and takes back an off; until T3 has it chosen, that is said once per launch", async (t) => {
+  const w = await world(t);
+  await w.startService();
+  await launch(w);
+  const first = await autostart(w);
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(existsSync(join(w.frontend, "index.html")), "built");
+  assert.equal(w.json("frontend/t3plus-frontend.json").bundlePath, w.bundle, "for the running app");
+  assert.deepEqual(said(w), [READY]);
+  // T3 rewrites its file again in the same launch: nothing more.
+  assert.equal((await autostart(w)).status, 0);
+  assert.deepEqual(said(w), [READY]);
+  // `off`, then T3 starts again, its frontend chosen by now: the off is taken back, nothing said.
+  await w.control("off");
+  writeFileSync(join(w.t3Home, "userdata", "desktop-settings.json"), JSON.stringify({ customFrontend: { directory: realpathSync(w.frontend) } }));
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.equal((await w.control("status")).off, false);
+  assert.deepEqual(said(w), [READY]);
+  assert.match(autostartLog(w), /through the service, frontend built anew\n/);
+  assert.match(autostartLog(w), /through the service, frontend current, off taken back\n/);
+  assert.deepEqual([w.signals(), w.calls("open"), w.calls("launchctl")], [[], [], []], "T3 never signalled, quit or opened");
 });
 
-test("on a Node without node:sqlite (before 22.13), whether an agent is at work is read with macOS's sqlite3", (t) => {
-  // Such a Node, as this one is with node:sqlite turned off.
-  const without = ["--no-experimental-sqlite"];
-  const probe = spawnSync(process.execPath, [...without, "-e", "try { require('node:sqlite'); console.log('has it') } catch { console.log('none') }"], { encoding: "utf8" });
-  if (probe.stdout !== "none\n") return t.skip("this Node keeps node:sqlite on");
-  const home = scratch(t);
-  assert.equal(underWayIn(t, home, without).stdout, "null\n", "no database");
-  mkdirSync(join(home, "userdata"));
-  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
-  t.after(() => db.close());
-  db.exec("CREATE TABLE other (x)");
-  assert.equal(underWayIn(t, home, without).stdout, "null\n", "a database without T3's runs");
-  db.exec("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)");
-  const add = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)");
-  add.run("run-done", "thread-1", "completed");
-  // Your own sqlite3 settings, which change what it prints, are not read: here XDG_CONFIG_HOME's.
-  const config = scratch(t);
-  mkdirSync(join(config, "sqlite3"));
-  writeFileSync(join(config, "sqlite3", "sqliterc"), ".headers on\n.mode box\n");
-  const env = { XDG_CONFIG_HOME: config };
-  assert.equal(underWayIn(t, home, without, env).stdout, "false\n");
-  add.run("run-now", "thread-2", "waiting");
-  const run = underWayIn(t, home, without, env);
-  assert.equal(run.stdout, "true\n");
-  assert.equal(run.stderr, "");
+test("autostart, newer T3: no service to load t3+ is said once per launch", async (t) => {
+  const w = await world(t);
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.deepEqual(said(w), ["t3+ did not load: the t3+ service has not run yet (installed t3+ before 0.25? Run step 3 of the install in ~/.t3plus/README.md, then node ~/.t3plus/t3plus.mjs setup). Details: ~/.t3plus/state/autostart.log"]);
+  assert.equal((await autostart(w)).status, 0);
+  assert.equal(said(w).length, 1);
+  assert.deepEqual([w.signals(), w.calls("open")], [[], []]);
+});
+
+test("autostart, newer T3: a service that comes up while it asks is used; one that can't build for the app is said once", async (t) => {
+  const w = await world(t);
+  await launch(w);
+  // At login both start: the service a moment after.
+  const running = autostart(w, 1000);
+  await sleep(1200);
+  await w.startService();
+  const first = await running;
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(said(w), [READY]);
+  assert.match(autostartLog(w), /through the service, frontend built anew\n/);
+  // An app whose page has no index.html: the service says why, and so does the notification.
+  const asar = join(w.bundle, "Contents", "Resources", "app.asar");
+  writeAsar(asar, { "apps/desktop/dist-electron/preload.cjs": "isCustomFrontend", "apps/server/dist/client/x.js": "x" });
+  // Dated well before the launch: ps counts whole seconds, and an app.asar newer than T3 would hold the frontend back.
+  utimesSync(asar, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.match(autostartLog(w), /the service could not get t3\+ ready: no index\.html in the app's bundled page\n/);
+  assert.deepEqual(said(w), [READY, "t3+ did not load: no index.html in the app's bundled page. Details: ~/.t3plus/state/autostart.log"]);
+});
+
+test("autostart, newer T3 with another T3 app running: the newest is taken when each loads t3+ through the service; else the apps found are logged. t3+ 0.24's loader is ended first", async (t) => {
+  const w = await world(t);
+  await w.startService();
+  await launch(w);
+  w.otherApp(writeBundle(join(w.dir, "apps", "T3 Code.app")));
+  const host = await w.oldHost();
+  const run = await autostart(w);
+  assert.equal(run.status, 0, run.stderr);
+  await host.gone;
+  assert.deepEqual(w.hostSignals(), ["SIGTERM"]);
+  assert.equal(w.json("frontend/t3plus-frontend.json").bundlePath, w.bundle, "for the app just launched");
+  assert.deepEqual(said(w), [READY]);
+  assert.match(autostartLog(w), /t3\+ 0\.24's loader ended\n.*through the service, frontend built anew\n/s);
+  // One of them on the inspector's route: which one to load is not for autostart to guess.
+  const older = writeBundle(join(w.dir, "apps2", "T3 Code (Beta).app"), { fuses: INSPECTOR_ON });
+  w.otherApp(older);
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.match(autostartLog(w), new RegExp(`more than one T3 Code app runs, not each loading t3\\+ through its service: ${older.replace(/[()]/g, "\\$&")}, ${w.bundle.replace(/[()]/g, "\\$&")}\n$`));
+  assert.deepEqual(said(w), [READY]);
+  assert.deepEqual(w.signals(), []);
+});
+
+test("autostart, a T3 that can't load t3+ (no inspector, no custom frontend): said once per launch, and T3 is left alone", async (t) => {
+  const w = await world(t, { bundle: { customFrontend: false, fuses: INSPECTOR_OFF } });
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.equal((await autostart(w)).status, 0);
+  assert.deepEqual(said(w), [UNSUPPORTED]);
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.deepEqual(said(w), [UNSUPPORTED, UNSUPPORTED], "the next launch says it again");
+  assert.deepEqual([w.signals(), w.calls("open")], [[], []]);
+});
+
+test("autostart, older T3: in through its inspector (here the CLI's stand-in); a launch it could not load into is said once, not tried again", async (t) => {
+  const w = await world(t, { bundle: { fuses: INSPECTOR_ON } });
+  // The CLI autostart runs, a stand-in: the stand-in app has no inspector to open.
+  const cli = (out) => writeFileSync(w.file("t3plus.mjs"), out);
+  cli(`console.error("t3+: t3+ files missing in ~/.t3plus"); process.exitCode = 1;`);
+  await launch(w);
+  assert.equal((await autostart(w)).status, 1);
+  assert.match(autostartLog(w), /could not load t3\+ after 1 attempts: t3\+'s built files are missing/);
+  assert.equal((await autostart(w)).status, 0, "this launch is not tried again");
+  assert.deepEqual(said(w), ["t3+ did not load. t3+'s built files are missing. Run ~/.t3plus/build.sh. Details: ~/.t3plus/state/autostart.log"]);
+  cli(`console.log("app origin: t3code://app -> 1:injected");`);
+  await launch(w);
+  assert.equal((await autostart(w)).status, 0);
+  assert.match(autostartLog(w), /1:injected \(attempt 1\)\n$/);
+  assert.equal(said(w).length, 1, "nothing said when it loads");
+  assert.deepEqual([w.signals(), w.calls("open")], [[], []]);
 });

@@ -130,7 +130,7 @@ test("a mistyped command fails at once, in one line, without looking for T3 or o
   const { code, out, err } = await cli(t, ["stauts"], { ps, port: await freePort() }).done;
   assert.equal(code, 1);
   assert.equal(out, "");
-  assert.equal(err, "t3+: unknown command stauts (on, off, status, relaunch or launch)\n");
+  assert.equal(err, "t3+: unknown command stauts (setup, on, off, status or launch)\n");
   assert.equal(existsSync(ps.calls), false, "ps was never run");
 });
 

@@ -10,7 +10,17 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const cp = require("child_process");
-const { DatabaseSync } = require("node:sqlite");
+// Node warns on stderr that node:sqlite is experimental each time a worker loads it. In t3+'s
+// service that is once per hub, into a file that only grows: that one warning is left out.
+const { DatabaseSync } = (() => {
+  const emit = process.emitWarning;
+  process.emitWarning = function (warning, ...rest) {
+    const type = typeof rest[0] === "string" ? rest[0] : rest[0]?.type;
+    if (type === "ExperimentalWarning" && /SQLite/i.test(String(warning?.message ?? warning))) return;
+    return emit.call(this, warning, ...rest);
+  };
+  try { return require("node:sqlite"); } finally { process.emitWarning = emit; }
+})();
 const cfg = workerData; // { t3Home, home, t3Cli, timeZone }
 const log = (...a) => parentPort.postMessage({ log: a.map(String) });
 const HOME = os.homedir();

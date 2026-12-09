@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.t3plus.service</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__HOME__/.t3plus/service.sh</string>
+  </array>
+  <!-- Started at login and kept running: T3 Code's window connects to it whenever it opens. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Started again when it fails. Ended by SIGTERM (at logout, say), it stays ended. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.t3plus/state/service.err</string>
+</dict>
+</plist>

@@ -1825,8 +1825,9 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   // ---------- T3's thread shortcuts, in the open profile (threadShortcuts.js) ----------
   const mac = isMac(win.navigator?.platform);
   // Which of T3's key rules apply: by T3's version, as the loader read it. When it could not
-  // tell, by the loader: the one that hands t3+ the keys first (inject/cdp-host.mjs) loads
-  // the newer builds, which turned the older loader's way in off.
+  // tell, by the loader: the one that hands t3+ the keys first (inject/page-hooks.js
+  // KEYS_FIRST_SOURCE, inlined into the boot script inject/frontend-boot.js) loads the newer
+  // builds, which turned the older loader's way in off.
   let newerFor = { version: undefined, newer: null };
   function newerRules() {
     const version = t3Version?.() ?? null;
@@ -2194,7 +2195,8 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   }
   // The newer builds step at the window in the capture phase and stop the key there: the
   // document never hears it. Where the loader hands t3+ each key before T3's own listeners
-  // (window.__t3plusKeysFirst, inject/cdp-host.mjs), t3+ steps from there (start()). The jumps
+  // (window.__t3plusKeysFirst: inject/page-hooks.js KEYS_FIRST_SOURCE, inlined into the boot
+  // script inject/frontend-boot.js), t3+ steps from there (start()). The jumps
   // (T3 runs them in the bubble phase) and t3+'s own keys stay in the document's capture
   // phase, which skips a key already run first: no key runs twice.
   const firstSeen = new WeakMap(); // keydown event -> whether its step was run

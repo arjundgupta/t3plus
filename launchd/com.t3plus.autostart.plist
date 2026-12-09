@@ -16,9 +16,6 @@
   <array>
     <string>__HOME__/.t3/userdata/server-runtime.json</string>
   </array>
-  <!-- And every 20 s: brings t3+ back on a newer T3 if its host was ended while T3 runs on. -->
-  <key>StartInterval</key>
-  <integer>20</integer>
   <!-- Also at login, in case the app is already open. -->
   <key>RunAtLoad</key>
   <true/>

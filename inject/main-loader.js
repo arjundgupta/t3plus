@@ -1,6 +1,6 @@
 // Evaluated inside the T3 Code desktop app's main process (through Node's inspector), on T3
-// builds that still open it. Newer builds turned that off: there, inject/cdp-host.mjs does
-// this job over Chromium's DevTools. Injects t3+ into the app window, re-injects after
+// builds that still open it. Newer builds turned that off: there, inject/service.mjs does
+// this job for t3+'s copy of T3's page. Injects t3+ into the app window, re-injects after
 // reloads, and keeps the usage feed fresh (with inject/hub.js, which both loaders share).
 // Everything here ends when the app quits. `globalThis.__t3plus.dispose()` undoes it.
 // `require` is the inspector's while this is evaluated, gone after its first await: every
@@ -42,7 +42,8 @@
   const inPage = (code) => PAGE_GUARD + code;
   const uncss = (wc, key) => { try { Promise.resolve(wc.removeInsertedCSS(key)).catch(() => {}); } catch {} };
   const contentsById = (id) => electron.webContents.getAllWebContents().find((wc) => wc.id === id) ?? null;
-  const pageOf = (wc) => ({ id: wc.id, run: (code) => wc.executeJavaScript(inPage(code)) });
+  // The hub's messages, for the stand-in in the page (inject/page-stub.js).
+  const pageOf = (wc) => ({ id: wc.id, send: (message) => wc.executeJavaScript(inPage(`window.__t3plusReceive?.(${JSON.stringify(message)});0`)) });
   // "In use": its window shown and not minimized. The page says when it is hidden, but only
   // once T3 has shown the window (T3 keeps background throttling off until then, and with it
   // the page reports itself visible). Focus does not matter: T3 on a second screen while you
@@ -98,7 +99,7 @@
     const environment = await Promise.race([asking, new Promise((r) => setTimeout(() => r(null), 400))]);
     if (gone()) return "skip";
     if (!environment) {
-      asking.then((env) => env && !gone() && wc.executeJavaScript(inPage(`window.__t3plusBoot && (window.__t3plusBoot.environment = ${JSON.stringify(env)});0`)).catch(() => {}));
+      asking.then((env) => env && !gone() && pageOf(wc).send({ kind: "environment", env }).catch(() => {}));
     }
     const { boot, feedTimes } = hub.boot(environment);
     const key = await wc.insertCSS(files.css);

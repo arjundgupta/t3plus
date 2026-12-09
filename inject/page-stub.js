@@ -1,12 +1,19 @@
 // Stands in for the Chrome extension APIs t3+ uses, so its content script can run
 // inside the T3 Code desktop window. Storage lives in this page's localStorage
-// (prefix "t3plus-ext:"). Feeds are handed in by the loader as window.__t3plusFeeds.
+// (prefix "t3plus-ext:"). Feeds are handed in by the loader as window.__t3plusFeeds, and
+// what changes later through window.__t3plusReceive.
 (() => {
   const boot = window.__t3plusBoot || {};
-  // One-way notes to the loader in the app's main process (it listens for these
-  // console lines), so nothing has to poll the page.
+  // One-way notes to the loader, so nothing has to poll the page: over the t3+ service's
+  // socket when the page has one open (a custom frontend's boot script sets it), else as
+  // console lines the loader in the app's main process listens for.
   const tell = (what, data) => {
-    try { console.debug("[t3plus]" + JSON.stringify({ what, ...data })); } catch {}
+    try {
+      const text = "[t3plus]" + JSON.stringify({ what, ...data });
+      const socket = window.__t3plusSocket;
+      if (socket && socket.readyState === 1) socket.send(JSON.stringify({ type: "note", text }));
+      else console.debug(text);
+    } catch {}
   };
   // A feed asked for (chrome.runtime.sendMessage({ url: ".../t3plus-<kind>.json" })) is
   // answered with the loader's copy, and the loader hears it was asked for: it publishes
@@ -21,6 +28,29 @@
     setTimeout(() => callback && callback(response), 0);
   };
   window.__t3plusFeeds = boot.feeds || {};
+  // What the loader hands the page after it loaded (inject/hub.js lists the kinds). Applied
+  // to the page's boot object as it is now: a re-injection replaces it.
+  window.__t3plusReceive = (message) => {
+    const now = window.__t3plusBoot;
+    switch (message && message.kind) {
+      case "feeds":
+        // Picked up now through t3+'s own hook: a synthetic "visibilitychange" also reached
+        // T3's listeners, which report activity to every environment and refresh their data.
+        Object.assign(window.__t3plusFeeds = window.__t3plusFeeds || {}, message.feeds);
+        try { window.__t3plusApp?.feedsUpdated?.(Object.keys(message.feeds)); } catch {}
+        break;
+      case "keybindings":
+        if (now) now.keybindings = message.rules;
+        break;
+      case "update":
+        if (now) now.update = message.info;
+        try { window.__t3plusApp?.updateInfo?.(message.info); } catch {}
+        break;
+      case "environment":
+        if (now) now.environment = message.env;
+        break;
+    }
+  };
   const P = "t3plus-ext:";
   const listeners = new Set();
   const parseRaw = (raw) => {

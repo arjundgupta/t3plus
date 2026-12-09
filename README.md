@@ -18,30 +18,25 @@ You need macOS, the T3 Code desktop app and Node 22.2+. Copy this to your coding
 Install t3+ for T3 Code on this Mac:
 1. git clone https://github.com/arjundgupta/t3plus ~/.t3plus
 2. sh ~/.t3plus/build.sh   (needs Node 22.2 or newer)
-3. Load it every time T3 Code starts:
-   mkdir -p ~/Library/LaunchAgents && sed "s#__HOME__#$HOME#g" ~/.t3plus/launchd/com.t3plus.autostart.plist > ~/Library/LaunchAgents/com.t3plus.autostart.plist && (launchctl bootout gui/$(id -u)/com.t3plus.autostart 2>/dev/null; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3plus.autostart.plist)
-4. With T3 Code open: node ~/.t3plus/t3plus.mjs on
-   If it says T3 Code was started without its DevTools port: node ~/.t3plus/t3plus.mjs relaunch
+3. Load it every time T3 Code starts, and start its service:
+   mkdir -p ~/Library/LaunchAgents && for job in autostart service; do sed "s#__HOME__#$HOME#g" ~/.t3plus/launchd/com.t3plus.$job.plist > ~/Library/LaunchAgents/com.t3plus.$job.plist && (launchctl bootout gui/$(id -u)/com.t3plus.$job 2>/dev/null; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3plus.$job.plist); done
+4. node ~/.t3plus/t3plus.mjs setup
+   It says what else to do, if anything.
 ```
 
 Settings are in T3 Code under Settings → t3+.
 
-- **Update:** t3+ tells you when a new version is out. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh && node ~/.t3plus/t3plus.mjs on`.
+- **Update:** t3+ tells you when a new version is out. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh && node ~/.t3plus/t3plus.mjs on`. Coming from 0.24 or older on T3 Code 0.1.16-nightly.20261208.5927 or newer? Run steps 3 and 4 of the install again.
 - **Turn off:** `node ~/.t3plus/t3plus.mjs off` (it loads again when T3 Code restarts)
-- **Uninstall:** `launchctl bootout gui/$(id -u)/com.t3plus.autostart; rm ~/Library/LaunchAgents/com.t3plus.autostart.plist; node ~/.t3plus/t3plus.mjs off; rm -rf ~/.t3plus`, then quit and reopen T3 Code.
+- **Uninstall:** on T3 Code 0.1.16-nightly.20261208.5927 and newer, first choose View → Restore Bundled Frontend in T3 Code. Then run `node ~/.t3plus/t3plus.mjs off; for job in autostart service; do launchctl bootout gui/$(id -u)/com.t3plus.$job; rm ~/Library/LaunchAgents/com.t3plus.$job.plist; done; rm -rf ~/.t3plus`, and quit and reopen T3 Code.
 
 ### How it loads
 
-Older T3 Code versions let t3+ in through their debugger, which t3+ opens for a moment at each launch.
+It depends on your T3 Code version:
 
-Newer T3 Code versions (0.1.14 and later) turned that off. There t3+ uses T3's DevTools port, which T3 opens only when it starts with it:
-
-- When you open T3 Code normally, t3+ restarts it once right away with the port on. You see it close and reopen.
-- If t3+ goes away while T3 keeps running, it comes back within 20 seconds, unless you turned it off. If you installed t3+ before 0.24.2, run step 3 again to get this.
-- Like quitting, the restart stops what T3 is running: agent turns and terminals. So t3+ does not restart T3 while an agent works. Run `node ~/.t3plus/t3plus.mjs relaunch` when it is done.
-- To turn the restart off, add `"relaunch": false` to `~/.t3plus/config.json` and run `node ~/.t3plus/t3plus.mjs relaunch` when you want t3+.
-- `node ~/.t3plus/t3plus.mjs launch` opens T3 Code with the port when it is not running.
-- While T3 Code runs with its DevTools port, any program on this Mac, under any user account, can connect to it on 127.0.0.1 and run code in T3's window: it can read what T3 shows and run commands as you through T3. The port closes when T3 Code quits. `off` does not close it.
+- **0.1.13 and older:** t3+ gets in through T3's debugger, which it opens for a moment at each launch.
+- **0.1.16-nightly.20261208.5927 and newer:** T3 shows t3+'s copy of its own page, chosen in View → Use Custom Frontend… (`setup` does this). A small script in that page connects to t3+'s service, a background process on 127.0.0.1, which loads t3+ into the page. Only T3's page and t3+'s own commands get in: each needs a token kept in `~/.t3plus/state`. When T3 Code updates, t3+ builds its copy again and T3 reloads into it. If the app is replaced while T3 Code is still open, t3+ waits until T3 Code starts again. T3 is never restarted. t3+ keeps one copy, so with two T3 apps open at once (say two channels), it follows the newest one.
+- **0.1.14 up to, but not including, 0.1.16-nightly.20261208.5927:** these can't load t3+. Update T3 Code.
 
 **T3 Code closes right after it opens?** You have t3+ 0.23 or older with a newer T3 Code. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh`, then open T3 Code.
 

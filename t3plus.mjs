@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 // t3+ inside the T3 Code desktop app.
-//   node ~/.t3plus/t3plus.mjs on        inject into the running app (autostart does this at each launch)
-//   node ~/.t3plus/t3plus.mjs off       remove it and reload the app window
+//   node ~/.t3plus/t3plus.mjs setup     make T3 Code load t3+ (newer T3 builds, once)
+//   node ~/.t3plus/t3plus.mjs on        load t3+ into the running app, or load it anew (autostart does this at each launch)
+//   node ~/.t3plus/t3plus.mjs off       remove it and reload the app window; it stays out until T3 Code starts again
 //   node ~/.t3plus/t3plus.mjs status    show windows and the loader's log
-//   node ~/.t3plus/t3plus.mjs relaunch  restart T3 Code with its DevTools port on (newer T3 builds need it)
-//   node ~/.t3plus/t3plus.mjs launch    open T3 Code, with its DevTools port on where the build needs it
-// Two ways in, by T3 build. Older builds: it briefly opens Node's inspector on 127.0.0.1:9229 in
-// the app's main process and closes it again. Newer builds turned that off (Electron's
-// EnableNodeCliInspectArguments fuse): there T3 runs with Chromium's DevTools port on 127.0.0.1,
-// and a process of t3+'s own (inject/cdp-host.mjs) loads t3+ into the app's page through it.
-import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+//   node ~/.t3plus/t3plus.mjs launch    open T3 Code
+// Two ways in, by T3 build (loadRoute in inject/app.mjs). Older builds: it briefly opens Node's
+// inspector on 127.0.0.1:9229 in the app's main process and closes it again. Newer builds turned
+// that off, and load a custom frontend instead: there T3 shows t3+'s copy of its page, which
+// t3+'s service (inject/service.mjs) loads t3+ into, and this script asks that service.
+// The builds in between have neither: t3+ can't load there.
+// Dev, through the service: `eval <code>` gives an expression's value in the page, or runs
+// statements (with `return` for a value); `page <file> "" [ms]` runs a file as a function body
+// and waits ms before it answers.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { appProcesses, findDevtools, inspectorAllowed, isHost, launchWithDevtools, relaunchWithDevtools } from "./inject/app.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { appProcesses, inspectorAllowed, loadRoute, stopOldHosts, t3Home, UNSUPPORTED } from "./inject/app.mjs";
+import { control, serviceFiles } from "./inject/service.mjs";
 
 const HOME = join(homedir(), ".t3plus");
 // Where SIGUSR1 opens T3's inspector: Node's default port (another one only for the tests' stand-in app).
@@ -41,16 +46,6 @@ export const CLOSE_INSPECTOR = "(() => { clearTimeout(globalThis.__t3plusInspect
 export const deadMansSwitch = (ms) =>
   `(() => { const i = require('inspector'); clearTimeout(globalThis.__t3plusInspectorTimer); globalThis.__t3plusInspectorTimer = setTimeout(() => { try { i.close(); } catch {} }, ${Math.max(0, Math.floor(ms))}); return 0; })()`;
 
-/**
- * The running app: this user's, launched by launchd, its binary run as the app. Not T3's own
- * server, `t3` command or background service, which run that binary as Node (inject/app.mjs).
- */
-function theApp() {
-  const apps = appProcesses();
-  if (apps.length !== 1) throw new Error(`expected one running T3 Code app, found ${apps.length}`);
-  return apps[0];
-}
-const mainPid = () => theApp().pid;
 /**
  * The inspector's targets on the port: null when nothing is there, [] when what is there gives
  * no inspector's list (it never answers, or answers something else). Either way at once: a
@@ -114,11 +109,10 @@ async function closeOpened() {
     ws.close();
   } catch {}
 }
-async function connect() {
+async function connect(app) {
   // Checked before T3's inspector is opened: without WebSocket (Node before 22) it
   // could be opened but never used, nor closed again.
   if (typeof WebSocket !== "function" || typeof fetch !== "function") throw new Error(`t3+ needs Node 22 or newer (this is ${process.version})`);
-  const app = theApp();
   const pid = app.pid;
   // Only to a build whose fuses say it opens the inspector: on any other SIGUSR1 may be unhandled, and end the app.
   if (inspectorAllowed(app.bundle) !== true) throw new Error("this T3 build does not open Node's inspector");
@@ -187,7 +181,7 @@ function shutdown(code) {
 }
 
 const LIST = `JSON.stringify(require("electron").webContents.getAllWebContents().map((w) => ({ id: w.id, type: w.getType(), url: w.getURL().slice(0, 80) })))`;
-const COMMANDS = new Set(["on", "off", "status", "eval", "page", "relaunch", "launch"]);
+const COMMANDS = new Set(["setup", "on", "off", "status", "eval", "page", "launch"]);
 async function run(cmd, args) {
   if (cmd === "eval") console.log(await c.evaluate(args[0]));
   else if (cmd === "page") {
@@ -222,234 +216,155 @@ async function run(cmd, args) {
     if (/:error\b/.test(String(result))) throw new Error(`could not load: ${result}`);
   }
 }
-// --- Newer T3 builds: over Chromium's DevTools ---------------------------------------------
-const HOST_SCRIPT = join(HOME, "inject", "cdp-host.mjs");
-const HOST_FILE = join(HOME, "state", "cdp-host.json");
-const readHost = () => { try { return JSON.parse(readFileSync(HOST_FILE, "utf8")); } catch { return null; } };
-/** The host loading t3+ into this app launch, if one is running (its pid may name another process by now). */
-const runningHost = (appPid) => { const h = readHost(); return h && h.appPid === appPid && isHost(h.pid) ? h : null; };
-/** Waits for the host file to satisfy `check`; the file then, or null. */
-async function waitForHost(check, ms) {
-  const until = Date.now() + ms;
-  for (;;) {
-    const h = readHost();
-    if (h && check(h)) return h;
-    if (Date.now() > until) return null;
-    await sleep(200);
-  }
-}
-// node:sqlite without a flag: Node 22.13+ or 23.4+ (by version: loading it here would print
-// Node's "experimental" warning on every run of this script).
-const hasSqlite = (v = process.versions.node) => { const [a, b] = v.split(".").map(Number); return a > 23 || (a === 23 && b >= 4) || (a === 22 && b >= 13); };
-/** What `on` prints: the host's answer for each app page ("1:injected"); throws when none loaded. */
-function report(result) {
-  console.log("app origin: devtools ->", result);
-  // A page that could not be loaded is a failure (autostart reads stderr for the reason).
-  if (/:error\b/.test(result) || !/injected/.test(result)) throw new Error(`could not load: ${result}`);
-}
-const lineAfter = (h, word, since) => [...(h?.log ?? [])].reverse().find((l) => l.slice(0, 24) >= since && l.includes(` ${word}: `)) ?? null;
-const answer = (line, word) => line.slice(line.indexOf(` ${word}: `) + word.length + 3);
-/**
- * The environment a host runs in: this one, less what marks an agent session it may have been
- * started from (an `on` typed in an agent's shell): the host outlives that session.
- */
-function hostEnv(env) {
-  const session = /^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_AGENT_SDK_VERSION|CLAUDE_PID|CLAUDE_EFFORT|AI_AGENT|T3CODE_THREAD_ID|T3CODE_DESKTOP_HOST_SCOPE)$/;
-  return Object.fromEntries(Object.entries(env).filter(([k]) => !session.test(k)));
-}
 
-// `off` leaves this until the next `on` (see hostOff).
-const OFF_NOTE = join(HOME, "state", "off-asked");
-
-/**
- * `on` on a newer T3. With `unlessOff` (autostart's watch, when the host is gone): nothing after an
- * `off`, no host replaced, and the note kept; the host it starts checks for an `off` itself too.
- */
-async function hostOn(app, devtools, { unlessOff = false } = {}) {
-  const since = new Date().toISOString();
-  const host = runningHost(app.pid);
-  if (unlessOff && (existsSync(OFF_NOTE) || host)) { console.log(host ? "app origin: devtools -> loaded already" : "app origin: devtools -> off"); return; }
-  if (host) {
-    // A new host loads every file anew (its own code, hub.js, the feeds, t3+'s version), as
-    // main-loader.js does on older builds. The running one ends and leaves t3+ in the page,
-    // where the new one replaces it (no reload).
-    try { process.kill(host.pid, "SIGTERM"); } catch {} // it may have ended just now
-    const until = Date.now() + 10_000;
-    while (isHost(host.pid) && Date.now() < until) await sleep(200);
-    if (isHost(host.pid)) throw new Error("the running t3+ host did not end");
-  }
-  // Its own process, outside the launch agent's group (launchd ends a job's group with it) and
-  // this script's: it lives as long as this T3 launch does.
-  mkdirSync(join(HOME, "state"), { recursive: true });
-  // `on` after an `off`: hosts that take over after a dropped connection load t3+ again.
-  if (!unlessOff) rmSync(OFF_NOTE, { force: true });
-  const outFile = join(HOME, "state", "cdp-host.out");
-  const out = openSync(outFile, "a");
-  // t3+'s data feeds run in the host and read T3's database with node:sqlite, which Node has
-  // without a flag from 22.13 on. An older Node: T3's own runtime instead (its app runs as Node).
-  const env = hostEnv(process.env);
-  const own = hasSqlite() ? { runtime: process.execPath, env } : { runtime: app.binary, env: { ...env, ELECTRON_RUN_AS_NODE: "1" } };
-  const hostArgs = [HOST_SCRIPT, "--pid", String(app.pid), "--port", String(devtools.port), ...(unlessOff ? ["--again", "0"] : [])];
-  const child = spawn(own.runtime, hostArgs, { detached: true, stdio: ["ignore", out, out], env: own.env });
-  closeSync(out);
-  child.unref();
-  // This launch's host: the one started here, or one an `on` run at the same time (autostart's,
-  // say) started in its place after this one began. That one's answer counts then.
-  const ours = (h) => h.appPid === app.pid && Number.isInteger(h.pid) && (h.pid === child.pid || String(h.startedAt ?? "") >= since);
-  const started = await waitForHost((h) => ours(h) && lineAfter(h, "start", since), 40_000);
-  if (!started) {
-    const other = runningHost(app.pid);
-    if (other && other.pid !== child.pid) return report(`${other.injected?.length ? other.injected.map((id) => `${id}:injected`).join(", ") : "loading"} (by the host already running)`);
-    let why = "";
-    try { why = readFileSync(outFile, "utf8").trim().split("\n").pop(); } catch {}
-    throw new Error(`the t3+ host did not start${why ? ` (${why})` : ""}`);
-  }
-  const result = answer(lineAfter(started, "start", since), "start");
-  if (!/no app page yet/.test(result)) return report(result);
-  // T3's window is still opening (just after a restart): the host loads t3+ once its page is there.
-  const loaded = await waitForHost((h) => ours(h) && h.injected?.length, 30_000);
-  return report(loaded ? loaded.injected.map((id) => `${id}:injected`).join(", ") : "no app page yet");
+// --- Newer T3 builds: through t3+'s service ----------------------------------------------------
+// The code the service loaded when it started. One started before that code last changed (an
+// update) runs the old code: `on` has launchd start it anew first. A service launchd does not
+// run (started by hand) is left as it is, and `on` says so and goes on.
+const SERVICE_CODE = ["service.mjs", "frontend.mjs", "websocket.mjs", "app.mjs", "asar.mjs", "page-hooks.js", "frontend-boot.js"];
+const HERE = dirname(fileURLToPath(import.meta.url));
+export function serviceOutdated(status, dir = HERE) {
+  const started = Date.parse(status?.startedAt);
+  return SERVICE_CODE.some((f) => { try { return statSync(join(dir, "inject", f)).mtimeMs > started; } catch { return false; } });
 }
-
-/** Runs `fn(page)` with a session on the app's page (eval, page, off without a host). */
-async function withAppPage(devtools, fn) {
-  const { connectCdp, appOriginOf } = await import("./inject/cdp-host.mjs");
-  const cdp = await connectCdp(devtools.ws);
+/** The service started anew by launchd: whether it was. */
+async function restartService(before) {
   try {
-    const { targetInfos = [] } = await cdp.send("Target.getTargets");
-    const target = targetInfos.find((t) => t.type === "page" && appOriginOf(t.url));
-    if (!target) throw new Error(`no app window found: ${JSON.stringify(targetInfos.map((t) => ({ type: t.type, url: t.url.slice(0, 80) })))}`);
-    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
-    const evaluate = async (expression) => {
-      const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
-      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-      return r.result?.value;
-    };
-    const shot = async (file) => { const { data } = await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId); writeFileSync(file, Buffer.from(data, "base64")); };
-    return await fn({ cdp, sessionId, evaluate, shot, target });
-  } finally {
-    cdp.close();
+    execFileSync("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/com.t3plus.service`], { stdio: ["ignore", "ignore", "pipe"], timeout: 15_000 });
+  } catch (e) {
+    const why = String(e.stderr || e.message || e).trim().split("\n").pop();
+    console.error(`t3+: the t3+ service runs older code and launchd could not restart it (${why}). Restart it to use the new code.`);
+    return false;
+  }
+  for (const until = Date.now() + 10_000; Date.now() < until; await sleep(200)) {
+    try { if ((await control("status")).pid !== before.pid) return true; } catch {}
+  }
+  throw new Error("the t3+ service did not come back after its restart");
+}
+// T3's own settings, where its custom frontend is chosen (View → Use Custom Frontend…).
+const settingsFile = () => join(t3Home(), "userdata", "desktop-settings.json");
+function readSettings(file) {
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch (e) {
+    if (e.code === "ENOENT") return {};
+    throw new Error(`could not read T3's settings (${file}): ${e.message}`);
+  }
+}
+/** Whether T3 has t3+'s frontend chosen: by the folder's real path, as T3 checks it. */
+const chosen = (settings) => { try { return settings.customFrontend?.directory === realpathSync(join(HOME, "frontend")); } catch { return false; } };
+const hintSetup = () => { try { if (!chosen(readSettings(settingsFile()))) console.log("T3 Code does not load t3+'s frontend yet. Run: node ~/.t3plus/t3plus.mjs setup"); } catch {} };
+
+// t3+ 0.24's loader for these builds, if it still runs from before an update: ended, or it would
+// load t3+ into the page beside the service (and `off` could not reach it). For `off` it takes
+// t3+ out of its page first.
+async function endOldHost(signal) {
+  if (await stopOldHosts(HOME, signal)) console.log("t3+ 0.24's loader was still running: ended it");
+}
+
+async function viaService(cmd, args) {
+  if (cmd === "on" || cmd === "off") await endOldHost(cmd === "off" ? "SIGUSR2" : "SIGTERM");
+  if (cmd === "on") {
+    const status = await control("status");
+    if (serviceOutdated(status)) await restartService(status);
+    const { rebuilt, results } = await control("on");
+    console.log("app origin: service ->", rebuilt ? "frontend built anew, T3 Code reloads into it" : results.join(", ") || "no T3 window connected");
+    if (results.some((r) => /:error\b/.test(r))) throw new Error(`could not load: ${results.join(", ")}`);
+    hintSetup();
+  } else if (cmd === "off") {
+    // Noted first, as the service notes it: kept until the next on, whatever the service does now.
+    const { off } = serviceFiles(HOME);
+    mkdirSync(dirname(off), { recursive: true });
+    writeFileSync(off, String(Date.now()));
+    let results;
+    try {
+      ({ results } = await control("off"));
+    } catch (e) {
+      throw new Error(`${e.message}. t3+ stays in open windows until the service is back, then leaves them`);
+    }
+    console.log("disposed:", results.join(", ") || "no T3 window connected");
+  } else if (cmd === "status") {
+    const s = await control("status");
+    console.log("windows:", JSON.stringify(s.pages));
+    console.log("loader:", JSON.stringify({ via: `service 127.0.0.1:${s.port}`, pid: s.pid, version: s.version, t3Version: s.t3Version, off: s.off, frontend: s.frontend, log: s.log }));
+    hintSetup();
+  } else if (cmd === "eval") console.log(await control("eval", { code: args[0] }));
+  else if (cmd === "page") {
+    // dev: run a file's code as an async function body in the app page
+    if (args[1]) throw new Error("screenshots need T3's inspector, which this T3 build does not open");
+    const wait = Number(args[2] ?? 0);
+    const r = await control("eval", { code: `(async () => { ${readFileSync(args[0], "utf8")}\n })()` });
+    if (wait) await sleep(wait);
+    console.log(typeof r === "string" ? r : JSON.stringify(r));
   }
 }
 
 /**
- * `off` on a newer T3. Noted first, and kept until the next `on`: a host that lost its connection
- * may be starting a new one right now, which then stays out. Each host found is ended; one that
- * ended while its connection was gone leaves t3+ in the page, taken out of every window here.
+ * Has T3 load t3+'s frontend: built now by the service, then chosen in T3's settings. Those are
+ * written only while T3 is not running (it would not read them, and its own saves would undo
+ * them); while it runs, you choose the folder in T3. Run again, it changes nothing.
  */
-async function hostOff(app) {
-  const { REMOVE, OFF_FILE, connectCdp, appOriginOf } = await import("./inject/cdp-host.mjs");
-  mkdirSync(dirname(OFF_FILE), { recursive: true });
-  writeFileSync(OFF_FILE, String(Date.now()));
-  for (let quiet = 0; quiet < 5; ) {
-    const host = runningHost(app.pid);
-    if (!host) { quiet += 1; await sleep(300); continue; }
-    quiet = 0;
-    process.kill(host.pid, "SIGUSR2");
-    const until = Date.now() + 15_000;
-    while (isHost(host.pid) && Date.now() < until) await sleep(200);
-    if (isHost(host.pid)) { console.log("the t3+ host did not end"); return; }
-  }
-  let devtools = null;
-  for (const until = Date.now() + 20_000; !(devtools = await findDevtools(app.pid)) && Date.now() < until; ) await sleep(500);
-  if (!devtools) throw new Error("no t3+ host runs now, but T3 Code's DevTools port does not answer, so t3+ may still be in its window until that reloads. Run off again in a moment.");
-  const cdp = await connectCdp(devtools.ws);
-  try {
-    const { targetInfos = [] } = await cdp.send("Target.getTargets");
-    for (const target of targetInfos.filter((t) => t.type === "page" && appOriginOf(t.url))) {
-      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
-      const evaluate = async (expression) => (await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)).result?.value;
-      if (await evaluate("window.__t3plusInjected === true || !!document.getElementById('t3plus-css')")) {
-        await evaluate(REMOVE);
-        await cdp.send("Page.reload", {}, sessionId);
-      }
-      await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
-    }
-  } finally {
-    cdp.close();
-  }
-  console.log("disposed");
-}
-
-async function viaDevtools(app, cmd, args) {
-  if (cmd === "relaunch") {
-    if (await findDevtools(app.pid)) { console.log("T3 Code already runs with its DevTools port"); return; }
-    const port = await relaunchWithDevtools(app);
-    console.log(`restarted T3 Code with its DevTools port on 127.0.0.1:${port}; t3+ loads once it is up`);
-    // Loaded from here too, autostart or not: once the new launch's DevTools answer.
-    let next = null;
-    let devtools = null;
-    const until = Date.now() + 90_000;
-    while (Date.now() < until && !devtools) {
-      await sleep(1000);
-      next = appProcesses().find((a) => a.pid !== app.pid) ?? null;
-      if (next) devtools = await findDevtools(next.pid);
-    }
-    if (!devtools) throw new Error("T3 Code did not come back with its DevTools port");
-    return hostOn(next, devtools);
-  }
-  // Before the port is asked for: it may be down a moment (the Mac waking), with a host waiting on it.
-  if (cmd === "off") return hostOff(app);
-  const devtools = await findDevtools(app.pid);
-  if (!devtools) throw new Error("T3 Code is running without its DevTools port, which this T3 build needs for t3+. Run: node ~/.t3plus/t3plus.mjs relaunch");
-  if (cmd === "on") return hostOn(app, devtools, { unlessOff: args.includes("--unless-off") });
-  if (cmd === "status") {
-    await withAppPage(devtools, async ({ cdp }) => {
-      const { targetInfos = [] } = await cdp.send("Target.getTargets");
-      console.log("windows:", JSON.stringify(targetInfos.filter((t) => t.type === "page").map((t) => ({ id: t.targetId.slice(0, 8), type: t.type, url: t.url.slice(0, 80) }))));
-    }).catch((e) => console.log("windows:", e.message));
-    const host = runningHost(app.pid);
-    console.log("loader:", host ? JSON.stringify({ via: `devtools 127.0.0.1:${devtools.port}`, host: host.pid, injected: host.injected, log: host.log }) : "not loaded (no t3+ host for this launch)");
+async function setup(app, bundle) {
+  await endOldHost();
+  const { frontend } = await control("rebuild", { bundle });
+  if (frontend.menu !== "rewritten") console.log("T3's menu call was not found: a project's menu has no Move to profile.");
+  const dir = realpathSync(join(HOME, "frontend"));
+  const file = settingsFile();
+  const settings = readSettings(file);
+  if (chosen(settings)) { console.log("T3 Code loads t3+ already"); return; }
+  if (app) {
+    execFileSync("pbcopy", [], { input: dir, timeout: 5000 });
+    console.log(`T3 Code is open. In it, choose View → Use Custom Frontend…, paste the folder (it is on the clipboard: ${dir}), then Trust and Use.`);
     return;
   }
-  if (cmd === "eval") { console.log(await withAppPage(devtools, ({ evaluate }) => evaluate(args[0]))); return; }
-  if (cmd === "page") {
-    // dev: run a file's code as an async function body in the app page; optional screenshot afterwards
-    const body = readFileSync(args[0], "utf8");
-    const shotFile = args[1] ?? "";
-    const wait = Number(args[2] ?? 0);
-    console.log(await withAppPage(devtools, async ({ evaluate, shot }) => {
-      const r = await evaluate(`(async () => { ${body}\n })()`);
-      if (wait) await sleep(wait);
-      if (shotFile) await shot(shotFile);
-      return typeof r === "string" ? r : JSON.stringify(r);
-    }));
-  }
+  // Written whole, every other setting kept.
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(`${file}.t3plus`, `${JSON.stringify({ ...settings, customFrontend: { directory: dir } }, null, 2)}\n`);
+  renameSync(`${file}.t3plus`, file);
+  console.log("T3 Code loads t3+ when it starts next");
+}
+
+/** The installed app: the channels autostart.sh looks for, in /Applications, then in ~/Applications. */
+function installedApp() {
+  const names = ["T3 Code (Nightly).app", "T3 Code (Beta).app", "T3 Code.app"];
+  const bundle = [...names.map((n) => join("/Applications", n)), ...names.map((n) => join(homedir(), "Applications", n))]
+    .find((b) => { try { execFileSync("test", ["-d", b]); return true; } catch { return false; } });
+  if (!bundle) throw new Error("T3 Code was not found in /Applications or ~/Applications");
+  return bundle;
 }
 
 async function main([cmd = "status", ...args]) {
   // Before anything opens T3's inspector: a mistyped command does not open it for nothing.
-  if (!COMMANDS.has(cmd)) throw new Error(`unknown command ${cmd} (on, off, status, relaunch or launch)`);
+  if (!COMMANDS.has(cmd)) throw new Error(`unknown command ${cmd} (setup, on, off, status or launch)`);
+  // The running app: this user's, launched by launchd, its binary run as the app. Not T3's own
+  // server, `t3` command or background service, which run that binary as Node (inject/app.mjs).
+  const apps = appProcesses();
+  const app = apps.length === 1 ? apps[0] : null;
   if (cmd === "launch") {
-    if (appProcesses().length) throw new Error("T3 Code is already running (relaunch restarts it)");
-    // The channels autostart.sh looks for, in /Applications, then in ~/Applications.
-    const names = ["T3 Code (Nightly).app", "T3 Code (Beta).app", "T3 Code.app"];
-    const bundle = [...names.map((n) => join("/Applications", n)), ...names.map((n) => join(homedir(), "Applications", n))]
-      .find((b) => { try { execFileSync("test", ["-d", b]); return true; } catch { return false; } });
-    if (!bundle) throw new Error("T3 Code was not found in /Applications or ~/Applications");
-    if (inspectorAllowed(bundle) === true) {
-      // This version lets t3+ in through its inspector: it needs no DevTools port.
-      execFileSync("open", ["-a", bundle], { stdio: "ignore", timeout: 15_000 });
-      console.log("opened T3 Code (this version needs no DevTools port)");
-      return;
-    }
-    console.log(`opened T3 Code with its DevTools port on 127.0.0.1:${await launchWithDevtools(bundle)}`);
+    if (apps.length) throw new Error("T3 Code is already running");
+    execFileSync("open", ["-a", installedApp()], { stdio: "ignore", timeout: 15_000 });
+    console.log("opened T3 Code");
     return;
   }
-  const app = theApp();
-  const inspector = inspectorAllowed(app.bundle);
-  // Only a build whose fuses say so gets SIGUSR1: on any other it may end the app. Newer builds
-  // (fuse off) always go through DevTools, and so does one whose fuses t3+ cannot read, once it
-  // has its DevTools port.
-  if (inspector !== true) {
-    if (inspector === false || cmd === "relaunch" || (await findDevtools(app.pid))) return viaDevtools(app, cmd, args);
-    throw new Error("could not read this T3 build's fuses, so t3+ did not open its inspector. Run: node ~/.t3plus/t3plus.mjs relaunch");
+  // More than one running (two channels, say): the service's commands need none of them, as
+  // long as each loads t3+ through it. Anything else has to know which one.
+  if (apps.length > 1) {
+    if (cmd === "setup" || !apps.every((a) => loadRoute(a.bundle) === "folder")) throw new Error(`expected one running T3 Code app, found ${apps.length}: ${apps.map((a) => a.bundle).join(", ")}`);
+    return viaService(cmd, args);
   }
-  if (cmd === "relaunch") { console.log("not needed: this T3 build opens Node's inspector, which t3+ uses"); return; }
+  // The running app's way in, else the installed one's (setup, and the service's commands, need no running app).
+  const bundle = app?.bundle ?? installedApp();
+  const route = loadRoute(bundle);
+  if (route === "unsupported") throw new Error(UNSUPPORTED);
+  if (cmd === "setup") {
+    if (route === "inspector") console.log("not needed: this T3 Code version lets t3+ in through its inspector. With T3 Code open: node ~/.t3plus/t3plus.mjs on");
+    else await setup(app, bundle);
+    return;
+  }
+  if (route === "folder") return viaService(cmd, args);
+  if (!app) throw new Error("expected one running T3 Code app, found 0");
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => shutdown(1));
   setTimeout(() => { console.error("t3+: gave up after 45 s"); shutdown(1); }, GIVE_UP_MS).unref();
   try {
-    c = await connect();
+    c = await connect(app);
   } catch (error) {
     await closeOpened();
     throw error;

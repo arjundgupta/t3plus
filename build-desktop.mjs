@@ -1,13 +1,14 @@
-// Builds the desktop bundle (minified) from extension/ into ~/.t3plus/dist.
+// Builds the desktop bundle (minified) from extension/ into dist/ next to this file
+// (~/.t3plus/dist in the standard install).
 //   node ~/.t3plus/build-desktop.mjs <path to the extension folder, with `npm ci` done>
 // Written into a scratch folder first and moved into place file by file, so a
 // window reload during a build never loads half-written files.
 import { copyFileSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 const src = resolve(process.argv[2] ?? ".");
-const out = join(homedir(), ".t3plus", "dist");
+const out = join(dirname(fileURLToPath(import.meta.url)), "dist");
 const work = `${out}.building`;
 const esbuild = createRequire(join(src, "package.json"))("esbuild");
 rmSync(work, { recursive: true, force: true });

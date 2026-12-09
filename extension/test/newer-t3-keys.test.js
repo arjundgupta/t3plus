@@ -160,7 +160,7 @@ async function setup({ version = NEW, keysFirst = version !== OLD, t3 = version 
   const doc = win.document;
   const opened = [];
   const t3Ran = [];
-  // The loader's own listener (inject/cdp-host.mjs), added before any of T3's.
+  // The loader's own listener (inject/frontend-boot.js), added before any of T3's.
   if (keysFirst) {
     win.__t3plusKeysFirst = (e) => {
       const f = win.__t3plusKeydown;

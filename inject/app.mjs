@@ -1,17 +1,15 @@
-// What t3+ learns about the running T3 Code app from outside it: which process is its main
-// one, where its app bundle is, its version, whether it still opens Node's inspector (t3+'s
-// way in on older builds) and its DevTools port (the way in on newer ones). Used by
-// t3plus.mjs, autostart.mjs and inject/cdp-host.mjs.
+// What t3+ learns about the T3 Code app from outside it: which process is its main one, where
+// its app bundle is, its version, and which way t3+ gets into it (loadRoute). Used by
+// t3plus.mjs, autostart.mjs and inject/service.mjs.
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { openAsar } from "./asar.mjs";
 
 export const HOME = join(homedir(), ".t3plus");
 const STATE = join(HOME, "state");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const run = (cmd, args, env = null) => { try { return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], ...(env ? { env: { ...process.env, ...env } } : {}) }); } catch { return ""; } };
+const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; } };
 
 /** The app's main binary: /…/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly), any channel. */
 export const APP_BINARY = /\/T3 Code[^/]*\.app\/Contents\/MacOS\/T3 Code[^/]*$/;
@@ -21,7 +19,7 @@ export const APP_BINARY = /\/T3 Code[^/]*\.app\/Contents\/MacOS\/T3 Code[^/]*$/;
  * as Node (ELECTRON_RUN_AS_NODE) rather than as the app: T3's own server, its `t3` command
  * and background service, or t3+'s autostart all run the app's binary so, with a script or
  * Node's options. The app itself gets none of those: nothing, or Chromium switches
- * (--remote-debugging-port=…) and macOS's old -psn_ argument.
+ * (--lang=…, say) and macOS's old -psn_ argument.
  */
 export const runsAsNode = (rest) => String(rest).trim().split(/\s+/).filter(Boolean).some((a) => !a.startsWith("-") || /^(-r|--require|-e|--eval|-p|--print|--import|--input-type|--inspect\S*)(=|$)/.test(a));
 /**
@@ -44,15 +42,68 @@ export function appProcesses(exclude = [process.pid, process.ppid], table = null
     })
     .map((m) => ({ pid: Number(m[1]), binary: m[3], bundle: m[3].replace(/\/Contents\/MacOS\/[^/]+$/, "") }));
 }
-export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
-/** Whether `pid` runs t3+'s host (inject/cdp-host.mjs): a pid kept in state/ may name another process by now. */
-export const isHost = (pid) => Number.isInteger(pid) && pid > 0 && /\/inject\/cdp-host\.mjs(\s|$)/.test(run("ps", ["-o", "args=", "-p", String(pid)]));
-/** When a process started (ps's lstart), as a Date.now() time; null when it is gone. */
-export function startedAt(pid) {
-  // ps writes lstart in LANG's language, which Date.parse cannot read: C's is English.
-  const text = run("ps", ["-o", "lstart=", "-p", String(pid)], { LC_ALL: "C" }).trim();
-  const at = text ? Date.parse(text) : NaN;
-  return Number.isFinite(at) ? at : null;
+
+/**
+ * When each of these processes started (ms since the epoch), from ps's elapsed time, which is in
+ * whole seconds: a start is never put earlier than it was. A process ps does not list is left out.
+ */
+export function startTimes(pids, now = Date.now()) {
+  const starts = new Map();
+  if (!pids.length) return starts;
+  for (const line of run("ps", ["-o", "pid=,etime=", "-p", pids.join(",")]).split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+    if (!m) continue;
+    const [days, hours, minutes, seconds] = m.slice(2).map((v) => Number(v ?? 0));
+    starts.set(Number(m[1]), now - (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000);
+  }
+  return starts;
+}
+
+/**
+ * Whether the process `pid` runs from a binary other than the file now at `binary`: its app was
+ * replaced while it ran (a new one renamed in, say), which its start time and the new app's
+ * file times may not show. From the files lsof says it runs from. null when that can't be told.
+ */
+export function runsReplacedBinary(pid, binary) {
+  let ino;
+  // As BigInts: inodes can pass 2^53, where Numbers would round two of them together.
+  try { ino = statSync(binary, { bigint: true }).ino; } catch { return null; }
+  // lsof is in /usr/sbin, which a launch agent's PATH may lack.
+  let out = "";
+  try { out = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "txt", "-F", "i"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, env: { ...process.env, PATH: `${process.env.PATH ?? "/usr/bin:/bin"}:/usr/sbin` } }); } catch {}
+  const inodes = new Set([...out.matchAll(/^i(\d+)$/gm)].map((m) => BigInt(m[1])));
+  return inodes.size ? !inodes.has(ino) : null;
+}
+
+/**
+ * t3+ 0.24's loader for T3 builds without an inspector (inject/cdp-host.mjs), still running
+ * from before an update to 0.25 (the file is gone; it has its code in memory): its pids.
+ */
+export function oldHosts(home = HOME) {
+  // This install's loader only, run as `node <home>/inject/cdp-host.mjs …`: not another
+  // install's (a test copy, say), nor a process that only names the file (an editor).
+  const script = join(home, "inject", "cdp-host.mjs");
+  return run("ps", ["-U", String(process.getuid()), "-o", "pid=,args="]).split("\n")
+    .map((l) => l.trim().match(/^(\d+)\s+(.*)$/))
+    .filter((m) => {
+      if (!m || Number(m[1]) === process.pid) return false;
+      const at = m[2].indexOf(` ${script}`);
+      return at > 0 && /(^|\/)node$/.test(m[2].slice(0, at)) && /^(\s|$)/.test(m[2].slice(at + 1 + script.length));
+    })
+    .map((m) => Number(m[1]));
+}
+/**
+ * Ends any such loader, waiting up to 5 s for each: by default with SIGTERM, which it takes as
+ * "stop, and leave t3+ in the page" (for the service to replace in place); with SIGUSR2 it takes
+ * t3+ out of the page first (`off`). How many there were.
+ */
+export async function stopOldHosts(home = HOME, signal = "SIGTERM") {
+  const pids = oldHosts(home);
+  for (const pid of pids) { try { process.kill(pid, signal); } catch {} }
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  for (const until = Date.now() + 5000; pids.some(alive) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 100));
+  if (pids.length) rmSync(join(home, "state", "cdp-host.json"), { force: true });
+  return pids.length;
 }
 
 /** The app's version (its Info.plist), or null. */
@@ -127,78 +178,40 @@ export function inspectorAllowed(bundle, stateDir = STATE) {
   return opens(wire);
 }
 
-/** The TCP ports `pid` listens on at 127.0.0.1 (lsof). */
-export function loopbackPorts(pid) {
-  return [...new Set(run("lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"]).split("\n")
-    .map((l) => l.match(/^n(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/))
-    .filter(Boolean)
-    .map((m) => Number(m[1])))];
-}
-/** What answers DevTools' /json/version on `port`, or null. */
-export async function devtoolsVersion(port, ms = 1500) {
+/** Whether the app at `bundle` can load a custom frontend: its preload has the bridge's isCustomFrontend. */
+export function customFrontendSupported(bundle) {
+  let archive;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(ms) });
-    if (!res.ok) return null;
-    const info = await res.json();
-    const ws = String(info?.webSocketDebuggerUrl ?? "");
-    return ws.startsWith(`ws://127.0.0.1:${port}/devtools/browser/`) ? { port, ws, product: String(info.Browser ?? ""), userAgent: String(info["User-Agent"] ?? "") } : null;
+    archive = openAsar(join(bundle, "Contents", "Resources", "app.asar"));
+    return archive.read("apps/desktop/dist-electron/preload.cjs")?.includes("isCustomFrontend") ?? false;
   } catch {
-    return null;
+    return false;
+  } finally {
+    archive?.close();
   }
 }
+
+/** Said wherever t3+ meets a T3 build it cannot get into. */
+export const UNSUPPORTED = "This T3 Code version can't load t3+. Update T3 Code to 0.1.16-nightly.20261208.5927 or later.";
 /**
- * The app's DevTools endpoint: one of the ports its main process listens on that answers as
- * DevTools does. null when T3 was started without --remote-debugging-port.
+ * The way t3+ gets into the app at `bundle`: "inspector" (older builds, which still open Node's
+ * inspector), "folder" (newer ones, which load a custom frontend: t3+'s copy of their page) or
+ * "unsupported" (builds between them, with neither).
  */
-export async function findDevtools(pid) {
-  for (const port of loopbackPorts(pid)) {
-    const found = await devtoolsVersion(port);
-    if (found) return found;
+export function loadRoute(bundle, stateDir = STATE) {
+  if (inspectorAllowed(bundle, stateDir) === true) return "inspector";
+  return customFrontendSupported(bundle) ? "folder" : "unsupported";
+}
+
+/** t3+'s settings (config.json, then server/config.local.json). */
+function config(home) {
+  let merged = {};
+  for (const file of ["config.json", "server/config.local.json"]) {
+    try { merged = { ...JSON.parse(readFileSync(join(home, file), "utf8")), ...merged }; } catch {}
   }
-  return null;
+  return merged;
 }
-
-/** A port free on 127.0.0.1 now. */
-export function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-/**
- * What T3 is opened with for t3+: its DevTools port (127.0.0.1 only), and its preload's
- * desktopBridge left changeable by the page, for t3+'s "Move to profile" in the folder menu.
- */
-export const launchArgs = (port) => [`--remote-debugging-port=${port}`, "--enable-features=ContextBridgeMutability"];
-/**
- * Restarts T3 with its DevTools port on: quits it as Cmd+Q does (SIGTERM runs T3's own
- * shutdown: its server stops, its windows close) and opens the same app again with the
- * switch. Waits for the old process to end first: `open` would only bring a quitting app
- * forward and drop the switch. Returns the port, or throws when T3 does not quit.
- */
-export async function relaunchWithDevtools({ pid, bundle }, { quitWithinMs = 30_000 } = {}) {
-  const port = await freePort();
-  // Its own processes (helpers, its server) end after it: the new launch waits for them, so
-  // its server finds T3's home free (one server per home).
-  const children = run("ps", ["-A", "-o", "pid=,ppid="]).split("\n").map((l) => l.trim().split(/\s+/).map(Number)).filter(([, ppid]) => ppid === pid).map(([p]) => p);
-  process.kill(pid, "SIGTERM");
-  const until = Date.now() + quitWithinMs;
-  while (alive(pid) && Date.now() < until) await sleep(200);
-  if (alive(pid)) throw new Error("T3 Code did not quit (it may be asking you something)");
-  const settled = Date.now() + 10_000;
-  while (children.some(alive) && Date.now() < settled) await sleep(200);
-  await sleep(300);
-  execFileSync("open", ["-a", bundle, "--args", ...launchArgs(port)], { stdio: "ignore", timeout: 15_000 });
-  return port;
-}
-/** Opens the app with its DevTools port on (it must not be running). Returns the port. */
-export async function launchWithDevtools(bundle) {
-  const port = await freePort();
-  execFileSync("open", ["-a", bundle, "--args", ...launchArgs(port)], { stdio: "ignore", timeout: 15_000 });
-  return port;
+/** T3's home as the loader finds it (inject/feeds.js): t3+'s config, else T3CODE_HOME, else ~/.t3. */
+export function t3Home(home = HOME) {
+  return config(home).t3Home || (process.env.T3CODE_HOME || "").trim() || join(homedir(), ".t3");
 }

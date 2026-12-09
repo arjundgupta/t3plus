@@ -2,10 +2,14 @@
 // for, its notes (asks, bot lists, health), the user's keybindings, this machine's T3 environment
 // and the daily update check. The loaders differ only in how they reach T3's page:
 //   inject/main-loader.js  from inside T3's main process (T3 builds that still open Node's inspector)
-//   inject/cdp-host.mjs    from a process of its own, over Chromium's DevTools (newer T3 builds)
-// Each hands the hub its pages, as { id, run(code) }: run() evaluates code in that page and
-// returns a promise (the loader adds its own check that the page is still T3's). CommonJS:
-// main-loader takes it with T3's own `require`.
+//   inject/service.mjs     from a process of its own, over a socket to t3+'s copy of T3's page (newer T3 builds)
+// Each hands the hub its pages, as { id, send(message) }: send() hands that page a message
+// for window.__t3plusReceive (inject/page-stub.js), one of
+//   { kind: "feeds", feeds }        new copies of these feeds
+//   { kind: "keybindings", rules }  the user's keybindings.json changed
+//   { kind: "update", info }        a newer t3+ is out
+//   { kind: "environment", env }    this machine as T3 names it, when it came late
+// and may return a promise. CommonJS: main-loader takes it with T3's own `require`.
 const fs = require("fs");
 const path = require("path");
 
@@ -20,7 +24,7 @@ function readBundle(home) {
  * @param {object} o
  * @param {string} o.home              ~/.t3plus
  * @param {(...a: string[]) => void} o.log
- * @param {() => Array<{id: number|string, run: (code: string) => Promise<unknown>}>} o.pages  the pages t3+ is in
+ * @param {() => Array<{id: number|string, send: (message: object) => unknown}>} o.pages  the pages t3+ is in
  * @param {(id: number|string) => boolean|Promise<boolean>} o.inUse  that page's window is shown and not minimized (true when the loader cannot tell)
  * @param {() => string} o.t3Version   T3's version, for the health log
  * @param {(o: {home: string, log: Function}) => object} o.createFeeds  inject/feeds.js
@@ -85,10 +89,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       // Hand over the new copies and let t3+ pick them up now rather than at its next poll,
       // those alone (each read asks for a fresh copy: all of them read on every push had the
       // bot feed republished every few seconds while only the threads feed moved).
-      // Through t3+'s own hook: a synthetic "visibilitychange" also reached T3's
-      // listeners, which report activity to every environment and refresh their data.
-      Promise.resolve(page.run(`(() => { Object.assign(window.__t3plusFeeds = window.__t3plusFeeds || {}, ${JSON.stringify(changed)});
-        try { window.__t3plusApp?.feedsUpdated?.(${JSON.stringify(Object.keys(changed))}); } catch {} })();0`)).catch(() => {});
+      Promise.resolve(page.send({ kind: "feeds", feeds: changed })).catch(() => {});
     }
   }
   function onAsk(page, kind, hidden = false) {
@@ -103,7 +104,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       if (Date.now() - last > FEEDS[kind].maxAge) publish(kind);
     };
     // Its window as the loader sees it: T3's main process knows whether it is shown (a page
-    // reports itself visible until its window is first shown); the DevTools host cannot tell.
+    // reports itself visible until its window is first shown); the service has the page's word.
     let shown;
     try { shown = inUse(page.id); } catch { return; }
     if (shown && typeof shown.then === "function") shown.then(answer, () => {});
@@ -187,15 +188,46 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       return null;
     }
   }
+  // Watched, not polled: the file itself while it is there (an editor's save may put a new file
+  // in its place, which is then watched), else its folder until it is there again.
   try {
     const file = keybindingsFile();
-    const onChange = (now, before) => {
-      if (disposed || (now.mtimeMs === before.mtimeMs && now.size === before.size)) return;
-      const rules = JSON.stringify(threadKeybindings());
-      for (const page of pages()) Promise.resolve(page.run(`window.__t3plusBoot && (window.__t3plusBoot.keybindings = ${rules});0`)).catch(() => {});
+    const name = path.basename(file);
+    const seen = () => { try { const s = fs.statSync(file); return `${s.mtimeMs}:${s.size}`; } catch { return "none"; } };
+    let last = seen();
+    let watcher = null;
+    const onChange = () => {
+      const now = seen();
+      if (disposed || now === last) return;
+      last = now;
+      const rules = threadKeybindings();
+      for (const page of pages()) Promise.resolve(page.send({ kind: "keybindings", rules })).catch(() => {});
     };
-    fs.watchFile(file, { interval: 500, persistent: false }, onChange);
-    undo.push(() => fs.unwatchFile(file, onChange));
+    const follow = () => {
+      try { watcher?.close(); } catch {}
+      watcher = null;
+      if (disposed) return;
+      try {
+        watcher = fs.watch(file, { persistent: false }, (event) => {
+          onChange();
+          if (event === "rename") follow();
+        });
+      } catch {
+        try {
+          watcher = fs.watch(path.dirname(file), { persistent: false }, (_event, changed) => {
+            if (changed && String(changed) !== name) return;
+            onChange();
+            if (fs.existsSync(file)) follow();
+          });
+        } catch {}
+      }
+      const own = watcher;
+      own?.on("error", () => { try { own.close(); } catch {} if (watcher === own) watcher = null; });
+      // A watch counts once the loop has polled again: a change made before then is looked for once, after.
+      setImmediate(() => setImmediate(onChange));
+    };
+    follow();
+    undo.push(() => { try { watcher?.close(); } catch {} watcher = null; });
   } catch {}
 
   // T3's description of this machine (/.well-known/t3/environment on its local server):
@@ -244,8 +276,8 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       fs.mkdirSync(path.join(home, "state"), { recursive: true });
       fs.writeFileSync(path.join(home, UPDATE_FILE), JSON.stringify(release));
       if (disposed) return;
-      const info = JSON.stringify(releaseForPage());
-      for (const page of pages()) Promise.resolve(page.run(`window.__t3plusBoot && (window.__t3plusBoot.update = ${info}); try { window.__t3plusApp?.updateInfo?.(${info}); } catch {} 0`)).catch(() => {});
+      const info = releaseForPage();
+      for (const page of pages()) Promise.resolve(page.send({ kind: "update", info })).catch(() => {});
     } catch (e) {
       log("update check failed:", String(e && e.message).slice(0, 120)); // tried again at the next tick
     } finally {

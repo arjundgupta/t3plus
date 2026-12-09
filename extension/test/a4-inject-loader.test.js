@@ -57,7 +57,7 @@ class FakeContents extends EventEmitter {
       this.boot = body;
       return 0;
     }
-    if (body.includes("feedsUpdated")) this.pushes.push([...body.matchAll(/"(home|bots|threads)":"/g)].map((m) => m[1]));
+    if (body.includes('__t3plusReceive?.({"kind":"feeds"')) this.pushes.push([...body.matchAll(/"(home|bots|threads)":"/g)].map((m) => m[1]));
     if (body.includes("projectMenu?.()")) return this.menu;
     return 0;
   }
