@@ -197,6 +197,11 @@ test("subagents that ended: finished ones happy, failed ones with x eyes and a �
   // No failure: nothing said about failures.
   decorate(prefs, subs.slice(0, 2));
   assert.equal(strip().getAttribute("aria-label"), "1 of 2 subagents working");
+  // "idle": finished its turn, and can be resumed. It was drawn and counted as working.
+  decorate(prefs, [subs[0], { title: "Scout", status: "idle" }]);
+  assert.equal(strip().title, "1 of 2 subagents working\n• Search\n✓ Scout");
+  assert.equal(minis()[1].style.getPropertyValue("--t3plus-bot-fill"), fills[1]);
+  assert.ok(minis()[1].hasAttribute("data-done"));
 });
 
 // Under Status colors bots.js passes botBadge the face's color, and the tile is drawn in

@@ -28,7 +28,9 @@ const MARKER = "[[t3plus:bot:v1]]";
 const MAX_TEXT = 280;
 const MAX_BOTS = 64;
 const MAX_SUBAGENTS = 12;
-const DONE = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
+// The statuses of a subagent still at work, as T3 lists them. Any other has ended: "idle" too
+// (its turn is over, with its result; it can be resumed), and one a later T3 may add.
+const WORKING = new Set(["pending", "starting", "running", "waiting"]);
 let computer = "";
 try { computer = cp.execFileSync("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 5000 }).trim(); } catch {}
 computer = (process.env.T3PLUS_COMPUTER || computer || os.hostname() || "").slice(0, 32);
@@ -589,7 +591,7 @@ function subagents(queries, threadId) {
   const latest = queries.latest.get(threadId);
   if (!latest) return [];
   const rows = queries.run.all(threadId, latest.run_id);
-  if (rows.every((r) => DONE.has(String(r.status || "")))) return [];
+  if (!rows.some((r) => WORKING.has(r.status))) return [];
   return rows.slice(0, MAX_SUBAGENTS).map((r) => ({ title: plain(json(r.payload_json)?.title || "").slice(0, 60), status: String(r.status || "").slice(0, 16) }));
 }
 

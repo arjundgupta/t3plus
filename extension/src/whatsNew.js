@@ -9,6 +9,12 @@ import { STORAGE_KEYS, T3PLUS } from "./config.js";
 
 export const WHATS_NEW = Object.freeze([
   {
+    version: "0.25.1",
+    notes: [
+      ["Subagents", "a bot no longer keeps its row of subagents after they finish."],
+    ],
+  },
+  {
     version: "0.25.0",
     notes: [
       ["Newer T3 Code", "on 0.1.16-nightly.20261208.5927 and later, t3+ loads through T3's custom frontend. T3 no longer restarts when it opens. Installed before this? Run steps 3 and 4 of the install again."],

@@ -110,6 +110,26 @@ test("bots: the latest message with text, plain (identifiers kept), the running 
   await worker.call("dispose");
 });
 
+test("bots: subagents are listed only while one is at work: idle ones have ended, and so has a status t3+ does not know", async (t) => {
+  const f = makeHome(t);
+  const bot = (id, ...statuses) => {
+    f.thread(id, id);
+    f.message(id, "assistant", 1, "Done.");
+    statuses.forEach((status, i) => f.subagent(id, `${id}-run`, i + 1, status, `Task ${i}`));
+  };
+  bot("idle", "idle", "idle");
+  bot("ended", "completed", "failed", "interrupted", "cancelled", "idle");
+  bot("unknown", "some_new_status");
+  for (const status of ["pending", "starting", "running", "waiting"]) bot(status, "idle", status);
+  f.close();
+  const worker = loadWorker(f.home);
+  await worker.call("bots", { ids: ["idle", "ended", "unknown", "pending", "starting", "running", "waiting"] });
+  const feed = botsFeed(f.home);
+  for (const id of ["idle", "ended", "unknown"]) assert.equal(feed[id].subagents, undefined, id);
+  for (const id of ["pending", "starting", "running", "waiting"]) assert.deepEqual(feed[id].subagents.map((s) => s.status), ["idle", id]);
+  await worker.call("dispose");
+});
+
 test("bots: a 60 KB line of markdown marks is read in moments", async (t) => {
   const f = makeHome(t);
   f.thread("b1", "Pointers");

@@ -632,8 +632,10 @@ export function decorateBotRows(doc, scan, bots, prefsByKey, previewFor = () => 
 // mark in the strip's tooltip. Failed and stopped ones had the finished face's happy
 // eyes and a ✓ too.
 const SUBAGENT_STOPPED = Object.freeze({ mood: "idle", mark: "–" });
+const SUBAGENT_DONE = Object.freeze({ mood: "done", mark: "✓" });
 const SUBAGENT_ENDS = new Map([
-  ["completed", Object.freeze({ mood: "done", mark: "✓" })],
+  ["completed", SUBAGENT_DONE],
+  ["idle", SUBAGENT_DONE], // its turn is over, with its result: it can be resumed
   ["failed", Object.freeze({ mood: "failed", mark: "✗" })],
   ["interrupted", SUBAGENT_STOPPED],
   ["cancelled", SUBAGENT_STOPPED],
