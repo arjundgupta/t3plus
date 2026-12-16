@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { appProcesses, inspectorAllowed, loadRoute, readFuseWire, runsAsNode, UNSUPPORTED } from "../../inject/app.mjs";
+import { appLayout, appProcesses, appVersion, customFrontendSupported, inspectorAllowed, loadRoute, readFuseWire, runsAsNode, UNSUPPORTED } from "../../inject/app.mjs";
+import { bundledClientInfo } from "../../inject/frontend.mjs";
 import { serviceOutdated } from "../../t3plus.mjs";
-import { INSPECTOR_OFF, INSPECTOR_ON, until, world, writeBundle } from "./folder-world.mjs";
+import { INSPECTOR_OFF, INSPECTOR_ON, until, world, writeAsar, writeBundle } from "./folder-world.mjs";
 
 // The ways t3+ gets into T3, by build (inject/app.mjs), and the CLI (t3plus.mjs) on each: run
 // in the folder world (folder-world.mjs), against stand-ins only. The real T3 is never found,
@@ -68,6 +69,36 @@ test("T3's main process is the one run as the app, not T3's server, its `t3` com
   const args = [`  100 ${bin} --lang=de`, `  200 ${bin} --type=renderer`, `  300 ${bin} /x/bin.mjs serve`, `  400 /Applications/Other.app/Contents/MacOS/Other`, `  500 ${bin}`].join("\n");
   assert.deepEqual(appProcesses([], { comm, args }).map((a) => a.pid), [100, 500]);
   assert.deepEqual(appProcesses([500], { comm, args }), [{ pid: 100, binary: bin, bundle: "/Applications/T3 Code (Nightly).app" }]);
+});
+
+test("on Linux, T3's main process is its binary run with no --type= (its parent is whatever launched it), not a helper or T3's server", () => {
+  const bin = "/opt/t3code-nightly-bin/t3code";
+  // ps's comm on Linux is the name alone: the binary is read from the arguments.
+  const comm = [`  100  4321 t3code`, `  200   100 t3code`, `  300   100 t3code`, `  400  4321 t3code`, `  500     1 t3code`, `  600  4321 node`].join("\n");
+  const args = [`  100 ${bin}`, `  200 ${bin} --type=zygote --no-zygote-sandbox`, `  300 ${bin} --type=renderer --lang=en-US`, `  400 ${bin} /x/server/bin.mjs --bootstrap-fd 3`, `  500 /tmp/.mount_T3Codeab12/t3code --ozone-platform=wayland`, `  600 /usr/bin/node /home/me/.t3plus/inject/service.mjs`].join("\n");
+  assert.deepEqual(appProcesses([], { comm, args }), [
+    { pid: 100, binary: bin, bundle: "/opt/t3code-nightly-bin" },
+    { pid: 500, binary: "/tmp/.mount_T3Codeab12/t3code", bundle: "/tmp/.mount_T3Codeab12" },
+  ]);
+  assert.deepEqual(appProcesses([100, 500], { comm, args }), []);
+});
+
+test("on Linux, the app's folder: app.asar under resources/, the fuses in its own binary, the version from app.asar's package.json", (t) => {
+  const dir = scratch(t, "t3plus-linux-");
+  const bundle = join(dir, "t3code-nightly-bin");
+  mkdirSync(join(bundle, "resources"), { recursive: true });
+  writeFileSync(join(bundle, "t3code"), Buffer.concat([Buffer.alloc(4096, 0x41), fuses(INSPECTOR_OFF)]));
+  writeAsar(join(bundle, "resources", "app.asar"), {
+    "package.json": JSON.stringify({ name: "t3code", version: "0.1.17-nightly.20261215.6275" }),
+    "apps/desktop/dist-electron/preload.cjs": "contextBridge.exposeInMainWorld('desktopBridge', { isCustomFrontend: () => true })",
+  });
+  assert.deepEqual(appLayout(bundle), { mac: false, binary: join(bundle, "t3code"), asar: join(bundle, "resources", "app.asar"), electron: join(bundle, "t3code") });
+  assert.equal(appLayout("/Applications/T3 Code.app").mac, true);
+  assert.equal(appVersion(bundle), "0.1.17-nightly.20261215.6275");
+  assert.equal(bundledClientInfo(bundle).t3Version, "0.1.17-nightly.20261215.6275");
+  assert.equal(inspectorAllowed(bundle, join(dir, "state")), false);
+  assert.equal(customFrontendSupported(bundle), true);
+  assert.equal(loadRoute(bundle, join(dir, "state")), "folder");
 });
 
 test("the way in, by T3 build: its inspector while its fuses open it, else its custom frontend, else none", (t) => {

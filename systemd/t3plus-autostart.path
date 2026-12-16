@@ -1,0 +1,13 @@
+# Runs t3plus-autostart.service when T3 Code rewrites server-runtime.json (it does when its
+# server starts), as launchd/com.t3plus.autostart's WatchPaths does on macOS. The file is in T3's
+# home: ~/.t3, unless T3CODE_HOME (or t3Home in ~/.t3plus/config.json) puts it elsewhere; then
+# this path goes there too.
+[Unit]
+Description=Load t3+ when T3 Code starts
+
+[Path]
+PathChanged=%h/.t3/userdata/server-runtime.json
+Unit=t3plus-autostart.service
+
+[Install]
+WantedBy=default.target

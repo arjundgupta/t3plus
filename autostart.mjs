@@ -33,10 +33,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RETRY_MS = Number(process.env.T3PLUS_TEST_RETRY_MS) || 2000;
 const log = (m) => appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`);
 const ps = (...args) => { try { return execFileSync("ps", args, { encoding: "utf8" }); } catch { return ""; } };
-/** A macOS notification, so a launch where t3+ could not load does not just look like plain T3. */
+/**
+ * A notification (macOS's, or on Linux notify-send's), so a launch where t3+ could not load does
+ * not just look like plain T3.
+ */
 function notify(message) {
   const quote = (s) => JSON.stringify(String(s)); // AppleScript strings use the same \" and \\ escapes
-  try { execFileSync("osascript", ["-e", `display notification ${quote(message)} with title "t3+"`], { timeout: 10_000 }); } catch {}
+  try {
+    execFileSync("osascript", ["-e", `display notification ${quote(message)} with title "t3+"`], { timeout: 10_000 });
+  } catch (e) {
+    if (e.code === "ENOENT") try { execFileSync("notify-send", ["--app-name=t3+", "t3+", String(message)], { timeout: 10_000 }); } catch {}
+  }
 }
 /** Why loading failed, in plain words, from the CLI's error output. */
 export function explain(stderr) {
