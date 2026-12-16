@@ -1,0 +1,15 @@
+# t3+'s service on Linux: the systemd user unit that does what launchd/com.t3plus.service does on
+# macOS. Started at login and kept running: T3 Code's window connects to it whenever it opens.
+#   cp ~/.t3plus/systemd/t3plus*.{service,path} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now t3plus.service t3plus-autostart.path
+[Unit]
+Description=t3+ service for T3 Code
+
+[Service]
+ExecStart=/bin/sh %h/.t3plus/service.sh
+# Started again when it fails. Ended by SIGTERM (at logout, say), it stays ended.
+Restart=on-failure
+RestartSec=2
+StandardError=append:%h/.t3plus/state/service.err
+
+[Install]
+WantedBy=default.target

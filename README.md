@@ -12,7 +12,7 @@ Pixel-art bots, profiles, a dithered glow and usage widgets for the T3 Code desk
 
 ## Install
 
-You need macOS, the T3 Code desktop app and Node 22.2+. Copy this to your coding agent (Claude Code, Codex or T3 Code itself):
+You need macOS or Linux, the T3 Code desktop app and Node 22.2+. Copy this to your coding agent (Claude Code, Codex or T3 Code itself):
 
 ```text
 Install t3+ for T3 Code on this Mac:
@@ -23,6 +23,20 @@ Install t3+ for T3 Code on this Mac:
 4. node ~/.t3plus/t3plus.mjs setup
    It says what else to do, if anything.
 ```
+
+**On Linux** (T3 Code's AppImage, or a package made from it such as the AUR's `t3code-nightly-bin`; needs T3 Code 0.1.16-nightly.20261208.5927 or newer and Node 22.13+):
+
+```text
+Install t3+ for T3 Code on this Linux machine:
+1. git clone https://github.com/arjundgupta/t3plus ~/.t3plus
+2. sh ~/.t3plus/build.sh   (needs Node 22.2 or newer)
+3. Start its service at login (systemd user units, in place of the launch agents):
+   mkdir -p ~/.config/systemd/user && cp ~/.t3plus/systemd/t3plus.service ~/.t3plus/systemd/t3plus-autostart.path ~/.t3plus/systemd/t3plus-autostart.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now t3plus.service t3plus-autostart.path
+4. node ~/.t3plus/t3plus.mjs setup
+   It says what else to do, if anything.
+```
+
+t3+ looks for T3 Code in `/opt/t3code*` and `/usr/lib/t3code*`. For an AppImage extracted elsewhere, set `T3PLUS_APP` to its folder (the one with the `t3code` binary and `resources/`). To uninstall on Linux, use `systemctl --user disable --now t3plus.service t3plus-autostart.path` and remove the three units from `~/.config/systemd/user/` in place of the `launchctl` steps.
 
 Settings are in T3 Code under Settings → t3+.
 

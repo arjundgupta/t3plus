@@ -15,7 +15,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { appProcesses, HOME, runsReplacedBinary, startTimes, t3Home as t3HomeOf } from "./app.mjs";
+import { appLayout, appProcesses, HOME, runsReplacedBinary, startTimes, t3Home as t3HomeOf } from "./app.mjs";
 import { buildFrontend, bundledClientInfo, frontendState, refreshBoot } from "./frontend.mjs";
 import { acceptWebSockets } from "./websocket.mjs";
 
@@ -71,7 +71,7 @@ async function serve(home) {
   const recent = [];
   let logSize = 0;
   try { logSize = statSync(paths.log).size; } catch {}
-  // launchd's file for this process's stderr (it appends to it): kept small as the log is.
+  // launchd's (or systemd's) file for this process's stderr (it appends to it): kept small as the log is.
   try { if (statSync(paths.err).size > LOG_CAP) truncateSync(paths.err, 0); } catch {}
   const log = (...a) => {
     const line = `${new Date().toISOString()} ${a.join(" ")}`;
@@ -196,12 +196,20 @@ async function serve(home) {
     }
     return swapped;
   }
-  // The folder the app is in: T3's updater puts a new app there in place of the old one.
+  // The folder the app is in: T3's updater puts a new app there in place of the old one. On
+  // Linux, where a package manager replaces the files inside the app's folder instead, the
+  // folder app.asar is in, for a new app.asar.
   let watcher = null;
   let watched = null;
   let settle = null;
+  const watchTarget = (b) => {
+    if (!b) return null;
+    if (appLayout(b).mac) return { dir: dirname(b), name: basename(b) };
+    const { asar } = appLayout(b);
+    return { dir: dirname(asar), name: basename(asar) };
+  };
   function watchBundle() {
-    const dir = bundle && dirname(bundle);
+    const dir = watchTarget(bundle)?.dir ?? null;
     if (dir === watched) return;
     watcher?.close();
     watcher = null;
@@ -209,7 +217,7 @@ async function serve(home) {
     if (!dir) return;
     // The app's name as it is now: `rebuild` may name another app in the same folder.
     const onChange = (_event, file) => {
-      if (!bundle || (file && file !== basename(bundle))) return;
+      if (!bundle || (file && file !== watchTarget(bundle)?.name)) return;
       clearTimeout(settle);
       settle = setTimeout(() => { settle = null; checkFrontend(); }, SETTLE_MS);
     };

@@ -1,0 +1,10 @@
+# Run by t3plus-autostart.path. Keeps t3+'s copy of T3's page current and takes back an `off`
+# from the last launch (autostart.mjs).
+[Unit]
+Description=t3+ autostart for T3 Code
+After=t3plus.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh %h/.t3plus/autostart.sh
+StandardError=append:%h/.t3plus/state/autostart.err
