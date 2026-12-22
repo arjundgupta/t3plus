@@ -10,7 +10,7 @@ import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, realpathS
 import { createRequire } from "node:module";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { appVersion, t3Home as t3HomeOf } from "./app.mjs";
+import { appLayout, appVersion, t3Home as t3HomeOf } from "./app.mjs";
 import { openAsar } from "./asar.mjs";
 
 const { bootScript } = createRequire(import.meta.url)("./page-hooks.js");
@@ -21,16 +21,19 @@ const STAMP = "t3plus-frontend.json";
 const MENU_CALL = "window.desktopBridge.showContextMenu(";
 const OWN_MENU_CALL = "window.__t3plusShowContextMenu(";
 
-const asarOf = (bundle) => join(bundle, "Contents", "Resources", "app.asar");
+const asarOf = (bundle) => appLayout(bundle).asar;
 const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
 const t3plusVersion = () => readJson(join(HERE, "..", "extension", "package.json"))?.version ?? "0.0.0";
 
-/** The app's bundled page as it is now, from a stat and its Info.plist (the archive is not read). */
+/**
+ * The app's bundled page as it is now, from a stat and its Info.plist (the archive is not read).
+ * On Linux, with no Info.plist, the version is from the archive's package.json.
+ */
 export function bundledClientInfo(bundle) {
   const asar = asarOf(bundle);
   const { size, mtimeMs } = statSync(asar);
   let plist = "";
-  try { plist = readFileSync(join(bundle, "Contents", "Info.plist"), "utf8"); } catch {}
+  if (appLayout(bundle).mac) try { plist = readFileSync(join(bundle, "Contents", "Info.plist"), "utf8"); } catch {}
   // A binary plist (none so far) is read by plutil.
   const t3Version = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1] ?? appVersion(bundle) ?? "unknown";
   return { asar, asarSize: size, asarMtimeMs: mtimeMs, t3Version };

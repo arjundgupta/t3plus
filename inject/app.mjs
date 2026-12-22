@@ -2,9 +2,9 @@
 // its app bundle is, its version, and which way t3+ gets into it (loadRoute). Used by
 // t3plus.mjs, autostart.mjs and inject/service.mjs.
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { openAsar } from "./asar.mjs";
 
 export const HOME = join(homedir(), ".t3plus");
@@ -13,6 +13,28 @@ const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: "u
 
 /** The app's main binary: /…/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly), any channel. */
 export const APP_BINARY = /\/T3 Code[^/]*\.app\/Contents\/MacOS\/T3 Code[^/]*$/;
+/**
+ * On Linux: the app's binary in its folder, as T3's AppImage (or a package made from it, such as
+ * /opt/t3code-nightly-bin) has it: /…/t3code, with resources/app.asar beside it.
+ */
+export const LINUX_BINARY = /^\/.+\/t3-?code$/i;
+/**
+ * Where the parts t3+ reads are in the app at `bundle`: a macOS app bundle (…/T3 Code.app), or
+ * on Linux the folder the app's binary is in (its "bundle" here), told apart by the .app name.
+ */
+export function appLayout(bundle) {
+  if (/\.app\/?$/.test(bundle)) {
+    return {
+      mac: true,
+      binary: join(bundle, "Contents", "MacOS", basename(bundle, ".app")),
+      asar: join(bundle, "Contents", "Resources", "app.asar"),
+      electron: join(bundle, "Contents", "Frameworks", "Electron Framework.framework", "Electron Framework"),
+    };
+  }
+  // Linux: Electron is linked into the app's own binary, so its fuses are there.
+  const binary = ["t3code", "t3-code"].map((n) => join(bundle, n)).find((b) => existsSync(b)) ?? join(bundle, "t3code");
+  return { mac: false, binary, asar: join(bundle, "resources", "app.asar"), electron: binary };
+}
 
 /**
  * Whether a process on the app's binary, with these arguments after the binary's path, runs
@@ -23,9 +45,12 @@ export const APP_BINARY = /\/T3 Code[^/]*\.app\/Contents\/MacOS\/T3 Code[^/]*$/;
  */
 export const runsAsNode = (rest) => String(rest).trim().split(/\s+/).filter(Boolean).some((a) => !a.startsWith("-") || /^(-r|--require|-e|--eval|-p|--print|--import|--input-type|--inspect\S*)(=|$)/.test(a));
 /**
- * T3's main processes: launched by launchd (ppid 1), the app's own binary run as the app (not
- * as Node), this user's only (with fast user switching another user's T3 is not ours). Not
- * `exclude`d ones: this script and the autostart that ran it may run on that same binary.
+ * T3's main processes, this user's only (with fast user switching another user's T3 is not
+ * ours), the app's own binary run as the app (not as Node). Not `exclude`d ones: this script and
+ * the autostart that ran it may run on that same binary.
+ * On macOS: launched by launchd (ppid 1), ps's comm the binary's whole path. On Linux, where
+ * comm is the name alone (and the app's parent is whatever launched it): the binary from the
+ * process's arguments, and none of Chromium's helpers (--type=…).
  */
 export function appProcesses(exclude = [process.pid, process.ppid], table = null) {
   const skip = new Set(exclude.map(Number));
@@ -33,14 +58,21 @@ export function appProcesses(exclude = [process.pid, process.ppid], table = null
   const comm = table?.comm ?? run("ps", ["-U", uid, "-o", "pid=,ppid=,comm="]);
   const argsText = table?.args ?? run("ps", ["-U", uid, "-o", "pid=,args="]);
   const args = new Map(argsText.split("\n").map((l) => l.trim().match(/^(\d+)\s+(.*)$/)).filter(Boolean).map((m) => [Number(m[1]), m[2]]));
-  return comm.split("\n")
-    .map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
-    .filter((m) => m && m[2] === "1" && !skip.has(Number(m[1])) && APP_BINARY.test(m[3]))
-    .filter((m) => {
-      const line = args.get(Number(m[1])) ?? m[3];
-      return !(line.startsWith(m[3]) && runsAsNode(line.slice(m[3].length)));
-    })
-    .map((m) => ({ pid: Number(m[1]), binary: m[3], bundle: m[3].replace(/\/Contents\/MacOS\/[^/]+$/, "") }));
+  const found = [];
+  for (const m of comm.split("\n").map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))) {
+    if (!m || skip.has(Number(m[1]))) continue;
+    const line = args.get(Number(m[1])) ?? m[3];
+    if (APP_BINARY.test(m[3])) {
+      if (m[2] !== "1" || (line.startsWith(m[3]) && runsAsNode(line.slice(m[3].length)))) continue;
+      found.push({ pid: Number(m[1]), binary: m[3], bundle: m[3].replace(/\/Contents\/MacOS\/[^/]+$/, "") });
+    } else if (!m[3].includes("/")) {
+      const binary = line.split(/\s+/)[0];
+      const rest = line.slice(binary.length);
+      if (!LINUX_BINARY.test(binary) || /(^|\s)--type=/.test(rest) || runsAsNode(rest)) continue;
+      found.push({ pid: Number(m[1]), binary, bundle: dirname(binary) });
+    }
+  }
+  return found;
 }
 
 /**
@@ -106,9 +138,19 @@ export async function stopOldHosts(home = HOME, signal = "SIGTERM") {
   return pids.length;
 }
 
-/** The app's version (its Info.plist), or null. */
+/** The app's version (its Info.plist on macOS, its app.asar's package.json on Linux), or null. */
 export function appVersion(bundle) {
-  return run("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", join(bundle, "Contents", "Info.plist")]).trim() || null;
+  const layout = appLayout(bundle);
+  if (layout.mac) return run("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", join(bundle, "Contents", "Info.plist")]).trim() || null;
+  let archive;
+  try {
+    archive = openAsar(layout.asar);
+    return JSON.parse(archive.read("package.json")?.toString("utf8") ?? "null")?.version ?? null;
+  } catch {
+    return null;
+  } finally {
+    archive?.close();
+  }
 }
 
 // Electron's fuses: build-time switches in its framework binary, after this sentinel as
@@ -162,7 +204,7 @@ export function readFuseWire(file) {
  * (the file is large); a read that failed is not kept, so the next run reads it again.
  */
 export function inspectorAllowed(bundle, stateDir = STATE) {
-  const file = join(bundle, "Contents", "Frameworks", "Electron Framework.framework", "Electron Framework");
+  const file = appLayout(bundle).electron;
   let stat;
   try { stat = statSync(file); } catch { return null; }
   const key = `${file}|${stat.size}|${stat.mtimeMs}`;
@@ -182,7 +224,7 @@ export function inspectorAllowed(bundle, stateDir = STATE) {
 export function customFrontendSupported(bundle) {
   let archive;
   try {
-    archive = openAsar(join(bundle, "Contents", "Resources", "app.asar"));
+    archive = openAsar(appLayout(bundle).asar);
     return archive.read("apps/desktop/dist-electron/preload.cjs")?.includes("isCustomFrontend") ?? false;
   } catch {
     return false;

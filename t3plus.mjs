@@ -13,12 +13,12 @@
 // Dev, through the service: `eval <code>` gives an expression's value in the page, or runs
 // statements (with `return` for a value); `page <file> "" [ms]` runs a file as a function body
 // and waits ms before it answers.
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appProcesses, inspectorAllowed, loadRoute, stopOldHosts, t3Home, UNSUPPORTED } from "./inject/app.mjs";
+import { appLayout, appProcesses, inspectorAllowed, loadRoute, stopOldHosts, t3Home, UNSUPPORTED } from "./inject/app.mjs";
 import { control, serviceFiles } from "./inject/service.mjs";
 
 const HOME = join(homedir(), ".t3plus");
@@ -219,21 +219,39 @@ async function run(cmd, args) {
 
 // --- Newer T3 builds: through t3+'s service ----------------------------------------------------
 // The code the service loaded when it started. One started before that code last changed (an
-// update) runs the old code: `on` has launchd start it anew first. A service launchd does not
-// run (started by hand) is left as it is, and `on` says so and goes on.
+// update) runs the old code: `on` has launchd (systemd on Linux) start it anew first. A service
+// neither runs (started by hand) is left as it is, and `on` says so and goes on.
 const SERVICE_CODE = ["service.mjs", "frontend.mjs", "websocket.mjs", "app.mjs", "asar.mjs", "page-hooks.js", "frontend-boot.js"];
 const HERE = dirname(fileURLToPath(import.meta.url));
 export function serviceOutdated(status, dir = HERE) {
   const started = Date.parse(status?.startedAt);
   return SERVICE_CODE.some((f) => { try { return statSync(join(dir, "inject", f)).mtimeMs > started; } catch { return false; } });
 }
-/** The service started anew by launchd: whether it was. */
+/**
+ * The service's job started anew: by launchd (com.t3plus.service), or where there is no launchctl
+ * (Linux), by systemd (the user unit t3plus.service). A failure is thrown with `manager` set.
+ */
+function restartServiceJob() {
+  const opts = { stdio: ["ignore", "ignore", "pipe"], timeout: 15_000 };
+  try {
+    execFileSync("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/com.t3plus.service`], opts);
+    return;
+  } catch (e) {
+    if (e.code !== "ENOENT") throw Object.assign(e, { manager: "launchd" });
+  }
+  try {
+    execFileSync("systemctl", ["--user", "restart", "t3plus.service"], opts);
+  } catch (e) {
+    throw Object.assign(e, { manager: "systemd" });
+  }
+}
+/** The service started anew by launchd or systemd: whether it was. */
 async function restartService(before) {
   try {
-    execFileSync("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/com.t3plus.service`], { stdio: ["ignore", "ignore", "pipe"], timeout: 15_000 });
+    restartServiceJob();
   } catch (e) {
     const why = String(e.stderr || e.message || e).trim().split("\n").pop();
-    console.error(`t3+: the t3+ service runs older code and launchd could not restart it (${why}). Restart it to use the new code.`);
+    console.error(`t3+: the t3+ service runs older code and ${e.manager} could not restart it (${why}). Restart it to use the new code.`);
     return false;
   }
   for (const until = Date.now() + 10_000; Date.now() < until; await sleep(200)) {
@@ -311,8 +329,8 @@ async function setup(app, bundle) {
   const settings = readSettings(file);
   if (chosen(settings)) { console.log("T3 Code loads t3+ already"); return; }
   if (app) {
-    execFileSync("pbcopy", [], { input: dir, timeout: 5000 });
-    console.log(`T3 Code is open. In it, choose View → Use Custom Frontend…, paste the folder (it is on the clipboard: ${dir}), then Trust and Use.`);
+    if (copy(dir)) console.log(`T3 Code is open. In it, choose View → Use Custom Frontend…, paste the folder (it is on the clipboard: ${dir}), then Trust and Use.`);
+    else console.log(`T3 Code is open. In it, choose View → Use Custom Frontend…, give it this folder: ${dir}, then Trust and Use.`);
     return;
   }
   // Written whole, every other setting kept.
@@ -322,13 +340,48 @@ async function setup(app, bundle) {
   console.log("T3 Code loads t3+ when it starts next");
 }
 
-/** The installed app: the channels autostart.sh looks for, in /Applications, then in ~/Applications. */
+/** `text` on the clipboard: pbcopy on macOS, wl-copy or xclip on Linux. Whether it is. */
+function copy(text) {
+  for (const [cmd, args] of [["pbcopy", []], ["wl-copy", []], ["xclip", ["-selection", "clipboard"]]]) {
+    try { execFileSync(cmd, args, { input: text, stdio: ["pipe", "ignore", "ignore"], timeout: 5000 }); return true; } catch {}
+  }
+  return false;
+}
+
+/**
+ * On Linux: the folders T3 Code may be installed in, each one its binary's folder (an AppImage
+ * extracted, or a package made from one, such as the AUR's /opt/t3code-nightly-bin), nightly
+ * first. T3PLUS_APP names one directly (an AppImage extracted somewhere else, say).
+ */
+function linuxAppDirs() {
+  const dirs = process.env.T3PLUS_APP ? [process.env.T3PLUS_APP] : [];
+  const rank = (n) => (/nightly/i.test(n) ? 0 : /beta/i.test(n) ? 1 : 2);
+  for (const root of ["/opt", "/usr/lib", "/usr/local/lib", join(homedir(), ".local", "lib"), join(homedir(), "Applications")]) {
+    let names = [];
+    try { names = readdirSync(root).filter((n) => /^t3-?code/i.test(n)); } catch {}
+    dirs.push(...names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map((n) => join(root, n)));
+  }
+  return dirs;
+}
+
+/**
+ * The installed app: the channels autostart.sh looks for, in /Applications, then in
+ * ~/Applications; on Linux, a T3 Code folder with resources/app.asar in it (linuxAppDirs).
+ */
 function installedApp() {
   const names = ["T3 Code (Nightly).app", "T3 Code (Beta).app", "T3 Code.app"];
-  const bundle = [...names.map((n) => join("/Applications", n)), ...names.map((n) => join(homedir(), "Applications", n))]
-    .find((b) => { try { execFileSync("test", ["-d", b]); return true; } catch { return false; } });
-  if (!bundle) throw new Error("T3 Code was not found in /Applications or ~/Applications");
+  const isDir = (d) => { try { execFileSync("test", ["-d", d]); return true; } catch { return false; } };
+  const bundle = [...names.map((n) => join("/Applications", n)), ...names.map((n) => join(homedir(), "Applications", n))].find(isDir)
+    ?? (process.platform === "linux" ? linuxAppDirs().find((d) => isDir(join(d, "resources"))) : undefined);
+  if (!bundle) throw new Error(process.platform === "linux" ? "T3 Code was not found in /opt or /usr/lib (set T3PLUS_APP to its folder)" : "T3 Code was not found in /Applications or ~/Applications");
   return bundle;
+}
+
+/** T3 Code opened: by `open` on macOS, on Linux its binary started on its own. */
+function openApp(bundle) {
+  const layout = appLayout(bundle);
+  if (layout.mac) { execFileSync("open", ["-a", bundle], { stdio: "ignore", timeout: 15_000 }); return; }
+  spawn(layout.binary, [], { detached: true, stdio: "ignore" }).unref();
 }
 
 async function main([cmd = "status", ...args]) {
@@ -340,7 +393,7 @@ async function main([cmd = "status", ...args]) {
   const app = apps.length === 1 ? apps[0] : null;
   if (cmd === "launch") {
     if (apps.length) throw new Error("T3 Code is already running");
-    execFileSync("open", ["-a", installedApp()], { stdio: "ignore", timeout: 15_000 });
+    openApp(installedApp());
     console.log("opened T3 Code");
     return;
   }
