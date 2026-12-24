@@ -311,6 +311,15 @@ test("a title T3 is writing anew: the title span itself, its own text, not the s
   assert.notEqual(readRowTitle(doc.getElementById("r3")).titleEl, doc.getElementById("t3"));
 });
 
+// T3 0.1.17+ cards: the project's name ([dir], small) on the top line, the title ([dir]) under it.
+test("a card with its project's name above the title: the title is the [dir] span the label starts with", () => {
+  const dom = createDom("/", `<div id="r1" role="button" aria-label="Baseten prep, No project"><div><span id="p1" class="text-xs" dir="ltr">No project</span><span>1d</span></div><div><span id="t1" class="text-sm" dir="ltr">Baseten prep</span><span dir="ltr">laptop</span></div></div>
+    <div id="r2" role="button" aria-label="Fix login, Working, acme"><span id="p2" dir="ltr">acme</span><span id="t2" dir="ltr">Fix login</span></div>`);
+  const doc = dom.window.document;
+  assert.deepEqual(readRowTitle(doc.getElementById("r1")), { title: "Baseten prep", titleEl: doc.getElementById("t1") });
+  assert.deepEqual(readRowTitle(doc.getElementById("r2")), { title: "Fix login", titleEl: doc.getElementById("t2") });
+});
+
 test("a bot whose title T3 is writing anew keeps its message on the title span, not on the copy", () => {
   const title = `${DEFAULT_BOT_MARKER} Ops`;
   const dom = sidebar([cardRow({ key: "env1:r1", title, word: "Working" }).replace(`dir="ltr">${title}</span>`, `dir="ltr">${title}${shimmer(title)}</span>`)]);

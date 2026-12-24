@@ -106,8 +106,21 @@ export function readRowTitle(row, textOf = null) {
   }
   if (!titleEl) {
     // T3's project-grouped rows have no sr-only copy: the visible [dir] span is the title.
-    const span = row.querySelector(T3_SELECTORS.rowDirTitle);
-    const value = span && onlyHiddenChildren(span) ? ownText(span, text) : null;
+    // Newer T3 cards also have a [dir] project name above the title ("No project"): the
+    // title is the [dir] span the row's label ("<title>, <status>, <project>") starts with,
+    // else the first one.
+    const label = row.getAttribute("aria-label") ?? "";
+    let span = null;
+    let value = null;
+    for (const candidate of row.querySelectorAll(T3_SELECTORS.rowDirTitle)) {
+      if (!onlyHiddenChildren(candidate)) continue;
+      const own = ownText(candidate, text);
+      if (span === null) [span, value] = [candidate, own];
+      if (own.trim() && (label === own || label.startsWith(`${own}, `))) {
+        [span, value] = [candidate, own];
+        break;
+      }
+    }
     if (value !== null && (!title || value === title)) {
       titleEl = span;
       title ||= value;
