@@ -5,7 +5,7 @@
 //   inject/service.mjs     from a process of its own, over a socket to t3+'s copy of T3's page (newer T3 builds)
 // Each hands the hub its pages, as { id, send(message) }: send() hands that page a message
 // for window.__t3plusReceive (inject/page-stub.js), one of
-//   { kind: "feeds", feeds }        new copies of these feeds
+//   { kind: "feeds", feeds }        new copies of these feeds (progress: the progress strip's tasks)
 //   { kind: "keybindings", rules }  the user's keybindings.json changed
 //   { kind: "update", info }        a newer t3+ is out
 //   { kind: "environment", env }    this machine as T3 names it, when it came late
@@ -13,11 +13,17 @@
 // and may return a promise. CommonJS: main-loader takes it with T3's own `require`.
 const fs = require("fs");
 const path = require("path");
+// The progress strip's tasks: loaded fresh with the hub (each loader loads hub.js anew).
+delete require.cache[require.resolve("./progress.js")];
+const { createProgress } = require("./progress.js");
+// Keep the one scheduler alive across window reloads and hub replacements.
+const queue = require("./queue/bridge.cjs");
 
 /** What goes into the page, all of it or nothing: the stand-in for the extension APIs and t3+'s build. */
 function readBundle(home) {
   const read = (f) => { try { return fs.readFileSync(path.join(home, f), "utf8"); } catch { return null; } };
   const files = { stub: read("inject/page-stub.js"), js: read("dist/content.js"), css: read("dist/content.css") };
+  if (files.js) files.js += queue.panel(home);
   return files.stub && files.js && files.css ? files : null;
 }
 
@@ -33,14 +39,21 @@ function readBundle(home) {
 function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   const read = (f) => { try { return fs.readFileSync(path.join(home, f), "utf8"); } catch { return null; } };
   const mtime = (f) => { try { return fs.statSync(path.join(home, f)).mtimeMs; } catch { return 0; } };
+  // Two atomic replacements can have the same modification time.
+  function feedStamp(file) {
+    try {
+      const st = fs.statSync(path.join(home, file));
+      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch { return null; }
+  }
   const undo = [];
   let disposed = false;
   let VERSION = "0.0.0";
   try { VERSION = JSON.parse(read("extension/package.json") || "{}").version || VERSION; } catch {}
 
   // Feeds are published on demand, with no polling. t3+ asks for a feed only while
-  // something on screen uses it (bots in the sidebar, the usage widgets or the details
-  // pool); the stand-in passes each ask on as a note. A feed that is asked for while the
+  // something on screen uses it (bots, widgets, details) or after chat activity
+  // when a usage chart is enabled. A feed that is asked for while the
   // window is in use, and whose file is stale, is republished and handed to the page. An
   // idle app costs nothing at all.
   const FEEDS = {
@@ -50,14 +63,39 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
     // under that, so each ask gets a fresh copy (timers run a little early or late).
     threads: { file: "feeds/t3plus-threads.json", maxAge: 1800 },
   };
-  const feeds = () => ({ home: read(FEEDS.home.file), bots: read(FEEDS.bots.file), threads: read(FEEDS.threads.file) });
+  const feeds = () => ({ home: read(FEEDS.home.file), bots: read(FEEDS.bots.file), threads: read(FEEDS.threads.file), progress: progress.text() });
   const data = createFeeds({ home, log });
   undo.push(() => data.dispose());
+  const jobQueue = queue.attach(home, pages, data.config);
+  if (jobQueue) undo.push(jobQueue.dispose);
+  // The progress strip's tasks (inject/progress.js): pushed, not asked for. A reporter's file
+  // write reaches the pages within the folder watch's debounce. Its liveness check runs only
+  // while a task is running and a window is in use (a page whose loader cannot tell yet counts).
+  const progress = createProgress({
+    home,
+    log,
+    roots: (ids) => data.roots(ids),
+    onChange: () => pushFeeds(),
+    inUse: () => pages().some((page) => {
+      try {
+        const shown = inUse(page.id);
+        if (shown && typeof shown.then === "function") {
+          Promise.resolve(shown).catch(() => {});
+          return true;
+        }
+        return shown === true;
+      } catch {
+        return false;
+      }
+    }),
+  });
+  undo.push(() => progress.dispose());
   let botIds = [];
-  const pushed = new Map(); // `${page id}:${kind}` -> mtime handed to that page
+  const pushed = new Map(); // page id -> last delivery of each feed
   const running = new Set();
   const lastRun = new Map(); // kind -> when its last publish started
   const queued = new Set();
+  progress.start();
   function publish(kind) {
     const feed = FEEDS[kind];
     if (!feed || disposed) return;
@@ -79,24 +117,47 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
         if (queued.delete(kind)) publish(kind);
       });
   }
-  function pushFeeds() {
+  function sendToPage(page, message, failed = () => {}) {
+    try { Promise.resolve(page.send(message)).catch(failed); }
+    catch { failed(); }
+  }
+  function pushFeeds(onlyId = null) {
+    if (disposed) return;
     // Each publication can serve several windows. Read each changed file
     // once and keep a separate delivery stamp for each page.
-    const files = Object.entries(FEEDS).map(([kind, feed]) => ({ kind, file: feed.file, at: mtime(feed.file) }));
+    const files = Object.entries(FEEDS).map(([kind, feed]) => ({ kind, file: feed.file, stamp: feedStamp(feed.file) }));
     for (const page of pages()) {
+      if (onlyId !== null && page.id !== onlyId) continue;
+      const previous = pushed.get(page.id) ?? {};
+      const delivery = {};
       const changed = {};
       for (const feed of files) {
-        const key = `${page.id}:${feed.kind}`;
-        if (!feed.at || pushed.get(key) === feed.at) continue;
+        if (!feed.stamp || previous[feed.kind]?.stamp === feed.stamp) continue;
         feed.text ??= read(feed.file);
+        if (feed.text === null) continue;
         changed[feed.kind] = feed.text;
-        pushed.set(key, feed.at);
+        delivery[feed.kind] = { stamp: feed.stamp };
+      }
+      // A page handed no progress yet holds no tasks: an empty list is no news to it.
+      const text = progress.text();
+      const had = previous.progress?.stamp;
+      if (had !== text && !(had === undefined && progress.empty())) {
+        changed.progress = text;
+        delivery.progress = { stamp: text };
       }
       if (!Object.keys(changed).length) continue;
       // Hand over the new copies and let t3+ pick them up now rather than at its next poll,
       // those alone (each read asks for a fresh copy: all of them read on every push had the
       // bot feed republished every few seconds while only the threads feed moved).
-      Promise.resolve(page.send({ kind: "feeds", feeds: changed })).catch(() => {});
+      // A closing window can throw immediately or reject later. Only undo
+      // this send's stamps, never a newer push or a subsequent injection.
+      const failed = () => {
+        for (const kind of Object.keys(delivery)) {
+          if (previous[kind] === delivery[kind]) previous[kind] = { stamp: null };
+        }
+      };
+      pushed.set(page.id, Object.assign(previous, delivery));
+      sendToPage(page, { kind: "feeds", feeds: changed }, failed);
     }
   }
   function onAsk(page, kind, hidden = false) {
@@ -131,6 +192,9 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   function onBotKeys(page, keys, refresh) {
     const ids = (Array.isArray(keys) ? keys.slice(0, MAX_KEYS) : []).filter((k) => typeof k === "string" && k.length <= MAX_KEY_CHARS).map((k) => k.slice(k.indexOf(":") + 1));
     keysByPage.set(page.id, ids);
+    updateBotKeys(refresh);
+  }
+  function updateBotKeys(refresh) {
     // Most wanted first, for the worker's cap: every window's first key (its open
     // thread), then the rest in each window's order (its bots, top down).
     const lists = [...keysByPage.values()];
@@ -148,11 +212,16 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
     let note;
     try { note = JSON.parse(text.slice(8)); } catch { return; }
     if (!note || typeof note !== "object") return;
-    if (note.what === "ask") onAsk(page, note.kind, note.hidden === true);
+    if (note.what === "jobQueue") jobQueue?.receive(page, note.command);
+    else if (note.what === "jobQueueSwitch" && typeof note.on === "boolean") jobQueue?.turn(note.on);
+    else if (note.what === "ask") onAsk(page, note.kind, note.hidden === true);
     else if (note.what === "bots") onBotKeys(page, note.keys, note.refresh === true);
     else if (note.what === "health") onHealth(note.problems);
     else if (note.what === "projectColor") onProjectColor(note.key, note.color);
     else if (note.what === "searchSettled") onSearchSettled(page, note.id, note.query);
+    // A task the page dismissed, or a finished one it showed for its 4 seconds: its file goes
+    // (only a file the folder's last read listed).
+    else if (note.what === "progress-dismiss") progress.dismiss(note.key, note.updatedAt);
   }
   // A search of T3's Settled shelf (the sidebar's search under it): answered to that page alone,
   // with the id it came with (the page keeps only its latest). One at a time per page: a newer
@@ -168,7 +237,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   async function runSearch(page, s) {
     s.running = true;
     try {
-      while (s.next && !disposed) {
+      while (s.next && !disposed && searches.get(page.id) === s) {
         const { id, query } = s.next;
         s.next = null;
         let answer;
@@ -178,7 +247,9 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
           log("settled search failed:", String(err && err.message).slice(0, 200));
           answer = { ok: false, results: [], more: false };
         }
-        if (!disposed) Promise.resolve(page.send({ kind: "settledSearch", id, ...answer })).catch(() => {});
+        if (!disposed && searches.get(page.id) === s) {
+          try { await page.send({ kind: "settledSearch", id, ...answer }); } catch {}
+        }
       }
     } finally {
       s.running = false;
@@ -268,7 +339,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   try {
     const file = keybindingsFile();
     const name = path.basename(file);
-    const seen = () => { try { const s = fs.statSync(file); return `${s.mtimeMs}:${s.size}`; } catch { return "none"; } };
+    const seen = () => { try { const s = fs.statSync(file); return `${s.ino}:${s.mtimeMs}:${s.size}`; } catch { return "none"; } };
     let last = seen();
     let watcher = null;
     const onChange = () => {
@@ -276,7 +347,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       if (disposed || now === last) return;
       last = now;
       const rules = threadKeybindings();
-      for (const page of pages()) Promise.resolve(page.send({ kind: "keybindings", rules })).catch(() => {});
+      for (const page of pages()) sendToPage(page, { kind: "keybindings", rules });
     };
     const follow = () => {
       try { watcher?.close(); } catch {}
@@ -308,17 +379,25 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   // T3's description of this machine (/.well-known/t3/environment on its local server):
   // its id, its name and what kind of machine it is. Nothing else is kept from it.
   let environmentCache = null;
-  async function hostEnvironment() {
-    if (environmentCache) return environmentCache;
+  let environmentPending = null;
+  function hostEnvironment() {
+    if (disposed || environmentCache) return Promise.resolve(disposed ? null : environmentCache);
+    // Startup can bring up several windows at once. Share the request and
+    // its retry. Both loaders still start the UI after at most 400 ms.
+    environmentPending ??= readEnvironment().finally(() => { environmentPending = null; });
+    return environmentPending;
+  }
+  async function readEnvironment(retry = true) {
     try {
       const runtime = JSON.parse(fs.readFileSync(path.join(data.config.t3Home, "userdata", "server-runtime.json"), "utf8"));
-      const response = await fetch(`http://127.0.0.1:${Number(runtime.port) || 3773}/.well-known/t3/environment`, { signal: AbortSignal.timeout(1500) });
+      const response = await fetch(`http://127.0.0.1:${Number(runtime.port) || 3773}/.well-known/t3/environment`, { signal: AbortSignal.timeout(retry ? 1500 : 2500) });
       const env = await response.json();
-      if (typeof env?.environmentId !== "string") return null;
+      if (disposed || typeof env?.environmentId !== "string") return null;
       const short = (v, max) => (typeof v === "string" ? v.slice(0, max) : null);
       environmentCache = { id: short(env.environmentId, 64), label: short(env.label, 64), machine: short(env.platform?.machine, 16) };
       return environmentCache;
-    } catch {
+    } catch (err) {
+      if (retry && !disposed && err?.name === "TimeoutError") return readEnvironment(false);
       return null; // T3's server not up yet: asked again at the next injection
     }
   }
@@ -352,7 +431,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       fs.writeFileSync(path.join(home, UPDATE_FILE), JSON.stringify(release));
       if (disposed) return;
       const info = releaseForPage();
-      for (const page of pages()) Promise.resolve(page.send({ kind: "update", info })).catch(() => {});
+      for (const page of pages()) sendToPage(page, { kind: "update", info });
     } catch (e) {
       log("update check failed:", String(e && e.message).slice(0, 120)); // tried again at the next tick
     } finally {
@@ -382,28 +461,34 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
      * newer and pushed (recorded after, its time was marked as delivered with the older text).
      */
     boot(environment) {
-      const feedTimes = Object.fromEntries(Object.entries(FEEDS).map(([kind, feed]) => [kind, mtime(feed.file)]));
+      const feedTimes = Object.fromEntries(Object.entries(FEEDS).map(([kind, feed]) => [kind, feedStamp(feed.file)]));
       const dataUrl = (text) => (text ? `data:image/svg+xml;base64,${Buffer.from(text).toString("base64")}` : "");
       let t3 = null;
       try { t3 = t3Version() || null; } catch {}
       // t3Version: T3's own version ("0.1.15-nightly.20261206.5838"), for page code that follows
       // what a T3 build does (its key rules); "unknown" when the loader could not tell.
       const boot = { version: VERSION, t3Version: t3, sampleUrl: dataUrl(read("dist/sample-spectrum.svg") || ""), sampleLightUrl: dataUrl(read("dist/sample-spectrum-light.svg") || ""), feeds: feeds(), environment, update: releaseForPage(), keybindings: threadKeybindings() };
-      return { boot, feedTimes };
+      boot.jobQueue = jobQueue?.status() ?? null;
+      // progress: the text boot.feeds carries, recorded as handed over in delivered().
+      return { boot, feedTimes: { ...feedTimes, progress: boot.feeds.progress } };
     },
     /** The page now holds the feeds `boot()` read, as of these times. */
     delivered(id, feedTimes) {
-      for (const kind of Object.keys(FEEDS)) pushed.set(`${id}:${kind}`, feedTimes[kind]);
+      pushed.set(id, Object.fromEntries(Object.entries(feedTimes).map(([kind, stamp]) => [kind, { stamp }])));
+      // A change while the loader was awaiting CSS or JS execution may
+      // have missed this page, especially for progress with no next poll.
+      pushFeeds(id);
     },
     /** A page went away: everything kept about it goes too. */
     forget(id) {
-      keysByPage.delete(id);
+      if (keysByPage.delete(id)) updateBotKeys(false);
       searches.delete(id);
-      for (const kind of Object.keys(FEEDS)) pushed.delete(`${id}:${kind}`);
+      pushed.delete(id);
     },
     onNote,
     publish,
     pushFeeds,
+    progress,
     debug: () => ({ lastRun: Object.fromEntries(lastRun), running: [...running], botKeys, health: health && JSON.parse(health) }),
     get disposed() { return disposed; },
     dispose() {

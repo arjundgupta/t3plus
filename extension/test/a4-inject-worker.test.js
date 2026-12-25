@@ -27,7 +27,7 @@ function makeHome(t) {
   db.exec(`
     CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
-    CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, started_at TEXT, status TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, started_at TEXT, completed_at TEXT, status TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, requested_at TEXT);
     CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, favicon_path TEXT, project_icon_json TEXT, deleted_at TEXT);`);
@@ -37,7 +37,7 @@ function makeHome(t) {
     home,
     thread: (id, title, payload = {}) => insert("orchestration_v2_projection_threads", { thread_id: id, project_id: "p1", title, created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z", deleted_at: null, archived_at: null, payload_json: payload }),
     message: (thread, role, minute, text) => insert("orchestration_v2_projection_messages", { message_id: `m${(n += 1)}`, thread_id: thread, role, created_at: `2026-11-01T10:${String(minute).padStart(2, "0")}:00Z`, updated_at: null, payload_json: { text } }),
-    subagent: (thread, run, minute, status, title) => insert("orchestration_v2_projection_subagents", { subagent_id: `s${(n += 1)}`, thread_id: thread, run_id: run, started_at: `2026-11-01T10:${String(minute).padStart(2, "0")}:00Z`, status, payload_json: { title } }),
+    subagent: (thread, run, minute, status, title, completedAt = null) => insert("orchestration_v2_projection_subagents", { subagent_id: `s${(n += 1)}`, thread_id: thread, run_id: run, started_at: `2026-11-01T10:${String(minute).padStart(2, "0")}:00Z`, completed_at: completedAt, status, payload_json: { title } }),
     session: (thread, driver, nativeId) => insert("orchestration_v2_projection_provider_threads", { provider_thread_id: `pt${(n += 1)}`, thread_id: thread, payload_json: { nativeThreadRef: { driver, nativeId } } }),
     project: (id, root, more = {}) => insert("projection_projects", { project_id: id, workspace_root: root, deleted_at: null, ...more }),
     close: () => db.close(),
@@ -91,7 +91,7 @@ test("bots: the latest message with text, plain (identifiers kept), the running 
   f.message("b1", "assistant", 3, ""); // the newest: no text yet
   f.subagent("b1", "r1", 1, "completed", "Old run");
   f.subagent("b1", "r2", 4, "running", "Check *user_id* usage");
-  f.subagent("b1", "r2", 5, "completed", "Read config_file");
+  f.subagent("b1", "r2", 5, "completed", "Read config_file", "2026-11-01T10:07:30Z");
   f.session("b1", "claudeAgent", "native-1");
   f.close();
   mkdirSync(join(f.home, ".claude", "projects", "proj"), { recursive: true });
@@ -105,9 +105,28 @@ test("bots: the latest message with text, plain (identifiers kept), the running 
     at: "2026-11-01T10:02:00Z",
     model: "Opus 4.1",
     computer: "Test-mac",
-    subagents: [{ title: "Check user_id usage", status: "running" }, { title: "Read config_file", status: "completed" }],
+    // startedAt / endedAt: the progress strip's times.
+    subagents: [
+      { title: "Check user_id usage", status: "running", startedAt: "2026-11-01T10:04:00Z", endedAt: null },
+      { title: "Read config_file", status: "completed", startedAt: "2026-11-01T10:05:00Z", endedAt: "2026-11-01T10:07:30Z" },
+    ],
     spend: { usd: 0.0135, tokens: 3300 },
   });
+  await worker.call("dispose");
+});
+
+test("bots: a T3 whose subagents table has no completed_at still lists them, with no end time", async (t) => {
+  const f = makeHome(t);
+  f.thread("b1", "Old T3");
+  f.message("b1", "assistant", 1, "Working.");
+  f.subagent("b1", "r1", 2, "running", "Scan");
+  f.close();
+  const db = new DatabaseSync(join(f.home, "t3", "userdata", "statev2.sqlite"));
+  db.exec("ALTER TABLE orchestration_v2_projection_subagents DROP COLUMN completed_at");
+  db.close();
+  const worker = loadWorker(f.home);
+  await worker.call("bots", { ids: ["b1"] });
+  assert.deepEqual(botsFeed(f.home).b1.subagents, [{ title: "Scan", status: "running", startedAt: "2026-11-01T10:02:00Z", endedAt: null }]);
   await worker.call("dispose");
 });
 
@@ -127,6 +146,8 @@ test("bots: subagents are listed only while one is at work: idle ones have ended
   await worker.call("bots", { ids: ["idle", "ended", "unknown", "pending", "starting", "running", "waiting"] });
   const feed = botsFeed(f.home);
   for (const id of ["idle", "ended", "unknown"]) assert.equal(feed[id].subagents, undefined, id);
+  assert.deepEqual(feed.ended.subagentFailure, { first: "2026-11-01T10:01:00Z", failed: [1, 2, 3] });
+  assert.equal(feed.idle.subagentFailure, undefined);
   for (const id of ["pending", "starting", "running", "waiting"]) assert.deepEqual(feed[id].subagents.map((s) => s.status), ["idle", id]);
   await worker.call("dispose");
 });
@@ -216,6 +237,31 @@ test("spend: the cache is written when it changed, at most every 30 s and on dis
   assert.deepEqual(cached, { usd: 0.0675, tokens: 16500 });
 });
 
+test("spend: replacing or rewriting a session log discards the old totals even at the same size", async (t) => {
+  const f = makeHome(t);
+  f.thread("b1", "Busy bot");
+  f.session("b1", "claudeAgent", "native-1");
+  f.close();
+  const log = join(f.home, ".claude", "projects", "proj", "native-1.jsonl");
+  mkdirSync(dirname(log), { recursive: true });
+  writeFileSync(log, claudeLine(1, 1000, 100));
+  const tokens = async () => {
+    const worker = loadWorker(f.home);
+    await worker.call("bots", { ids: ["b1"] });
+    await worker.call("dispose");
+    return botsFeed(f.home).b1.spend.tokens;
+  };
+  assert.equal(await tokens(), 1100);
+  writeFileSync(log + ".new", claudeLine(2, 3000, 300) + claudeLine(3, 5000, 500));
+  realFs.renameSync(log + ".new", log);
+  assert.equal(await tokens(), 8800, "a larger replacement is read from the beginning");
+  const size = statSync(log).size;
+  writeFileSync(log, claudeLine(4, 4000, 400) + claudeLine(5, 6000, 600));
+  realFs.utimesSync(log, 1, 1);
+  assert.equal(statSync(log).size, size);
+  assert.equal(await tokens(), 11000, "a same-size rewrite is read again too");
+});
+
 test("spend: a worker stopped by dispose has written its cache (a real worker thread)", async (t) => {
   const f = makeHome(t);
   f.thread("b1", "Busy bot");
@@ -272,7 +318,7 @@ test("spend: Codex sessions not on this machine are all looked for in one walk o
 
 /** T3's API as the home feed reads it: its environment over HTTP, its usage and config over a
  *  WebSocket. Resolves once both were asked for (the read's deadline is set by then). */
-function fakeT3Api(t, f, { sources }) {
+function fakeT3Api(t, f, { sources, providers = [], summary = null }) {
   writeFileSync(join(f.home, "t3", "userdata", "server-runtime.json"), JSON.stringify({ port: 4999 }));
   t.mock.method(globalThis, "fetch", async () => ({ json: async () => ({ orchestrationProtocolVersion: 2 }) }));
   let asked;
@@ -282,11 +328,10 @@ function fakeT3Api(t, f, { sources }) {
     send(text) {
       const frame = JSON.parse(text);
       const reply = (m) => queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(m) }));
-      if (frame.id === "summary") reply({ _tag: "Exit", requestId: "summary", exit: { _tag: "Success", value: { buckets: [{ day: "2026-11-19", provider: "claudeAgent", costUsd: 1.5, totals: { outputTokens: 10 } }], sources: [] } } });
+      if (frame.id === "summary") reply({ _tag: "Exit", requestId: "summary", exit: { _tag: "Success", value: summary ?? { buckets: [{ day: "2026-11-19", provider: "claudeAgent", costUsd: 1.5, totals: { outputTokens: 10 } }], sources: [] } } });
       if (frame.id === "config") {
-        const values = [{ type: "snapshot", payload: { config: { providers: [] } } }];
-        if (sources) values.push({ type: "usageLimitSourcesUpdated", payload: { sources } });
-        reply({ _tag: "Chunk", requestId: "config", values });
+        if (sources) reply({ _tag: "Chunk", requestId: "config", values: [{ type: "usageLimitSourcesUpdated", payload: { sources } }] });
+        if (providers) reply({ _tag: "Chunk", requestId: "config", values: [{ type: "snapshot", payload: { config: { providers } } }] });
         asked();
       }
     }
@@ -418,29 +463,102 @@ test("settled search: T3's Settled shelf (settled by hand or by T3, no subagents
   await worker.call("dispose");
 });
 
-test("home: T3 that sends no usage-limit sources still gets its home feed, with what came by the deadline", async (t) => {
+for (const indexed of [false, true]) {
+  test(`settled search: ${indexed ? "indexed" : "batched"} lookups retain ordering, literal text and the hidden tail across edits`, async (t) => {
+    const f = makeHome(t);
+    const file = join(f.home, "t3", "userdata", "statev2.sqlite");
+    f.project("p1", "/w/project", { title: "Release" });
+    for (let i = 0; i < 49; i++) {
+      const at = new Date(Date.UTC(2026, 9, 11, 12, 0, -i)).toISOString();
+      f.thread("t" + i, i === 48 ? "Shared hidden" : "Shared note " + i, { settledAt: at });
+    }
+    f.message("t2", "assistant", 1, "Old journal 10%_A");
+    f.message("t2", "assistant", 2, "Recent journal 10%_A");
+    f.message("t2", "assistant", 3, "Hidden ```journal 10%_A```");
+    f.message("t2", "tool", 4, "Never a journal 10%_A");
+    f.message("t1", "user", 1, "Another journal 10%_A");
+    f.message("t3", "user", 1, "Another journal 1000_A");
+    f.message("t4", "user", 1, "Shared hidden message");
+    f.message("t5", "assistant", 1, "[".repeat(60000) + ' final checkpoint: **publish**\n  "Release" at C:\\output');
+    f.message("t6", "user", 1, "Do not include [hidden](https://example.test/checkpoint) or ```final checkpoint```");
+    f.close();
+    const db = new DatabaseSync(file);
+    t.after(() => db.close());
+    if (indexed) db.exec("CREATE INDEX thread_messages ON orchestration_v2_projection_messages(thread_id, created_at DESC)");
+    const worker = loadWorker(f.home);
+    t.after(() => worker.call("dispose"));
+    const ask = (query) => worker.call("searchSettled", { query });
+    const ids = async (query) => (await ask(query)).results.map((r) => r.key);
+    const many = await ask("shared");
+    assert.equal(many.results.length, 40);
+    assert.equal(many.more, true);
+    assert.deepEqual(await ids("shared hidden"), ["env-test:t4", "env-test:t48"], "only the extended search exposes the 49th title");
+    assert.deepEqual(await ids("shared hidden m"), ["env-test:t4"]);
+    assert.deepEqual(await ids("hidden rele"), ["env-test:t48"], "words may span title and project");
+    assert.deepEqual(await ids("journal"), ["env-test:t1", "env-test:t2", "env-test:t3"]);
+    const literal = await ask("journal 10%_");
+    assert.deepEqual(literal.results.map((r) => r.snippet), ["Another journal 10%_A", "Recent journal 10%_A"]);
+    assert.equal(literal.more, false);
+    assert.deepEqual(await ids("journal 10%_absent"), []);
+    assert.deepEqual(await ids("journal 10"), ["env-test:t1", "env-test:t2", "env-test:t3"], "backspacing can add results");
+    assert.deepEqual(await ids("deploym"), []);
+    db.exec("UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text','Deployment') WHERE thread_id='t3'");
+    assert.deepEqual(await ids("deploymen"), ["env-test:t3"], "a commit discards even an empty candidate list");
+    const tail = await ask("checkpoint");
+    assert.deepEqual(tail.results.map((r) => r.key), ["env-test:t5"], "full message text, excluding code blocks and link targets");
+    assert.match(tail.results[0].snippet, /final checkpoint: publish/);
+    assert.ok(tail.results[0].snippet.length <= 140);
+    assert.deepEqual(await ids('publish "release"'), ["env-test:t5"], "quotes and newlines are escaped in the raw JSON");
+    assert.deepEqual(await ids('C:\\output'), ["env-test:t5"], "literal backslash");
+  });
+}
+
+test("home: a usage-limit source arriving before the provider snapshot still includes native accounts", async (t) => {
   const f = makeHome(t);
   f.close();
-  const configAsked = fakeT3Api(t, f, { sources: null });
+  const provider = { driver: "claudeAgent", instanceId: "local", usageLimits: { windows: [{ kind: "session", usedPercent: 42 }] } };
+  const day = new Date().toLocaleDateString("en-CA");
+  const summary = { buckets: [null, { day, provider: "claude", totals: { outputTokens: 50 } }] };
+  fakeT3Api(t, f, { sources: [], providers: [provider], summary });
   const cli = fakeCli(f);
-  // The clock pinned to the day after the fixture's spend: the feed keeps the days counted
-  // back from today, and on the real clock that day would age out of them in time.
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-11-20T12:00:00Z") });
   const worker = loadWorker(f.home, { t3Cli: cli.path });
-  const publishing = worker.call("home");
-  await configAsked;
-  t.mock.timers.tick(45_000);
-  assert.equal(await publishing, true);
+  await worker.call("home");
   const feed = JSON.parse(readFileSync(join(f.home, "feeds", "t3plus-home.json"), "utf8"));
-  assert.deepEqual(feed.limits, { claude: [], codex: null, pool: null });
-  assert.deepEqual(feed.spend, { "2026-11-19": { claudeAgent: [1.5, 10] } });
-  t.mock.timers.reset();
+  delete summary.buckets;
+  await worker.call("home");
+  const next = JSON.parse(readFileSync(join(f.home, "feeds", "t3plus-home.json"), "utf8"));
   await worker.call("dispose");
-  // The session's revoke runs on its own: waited for, or it may still write into the home being removed.
-  const revoked = () => cli.calls().some((c) => c.startsWith("auth session revoke"));
-  for (let waited = 0; !revoked() && waited < 5000; waited += 20) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(revoked(), "the session was revoked");
+  for (let waited = 0; !cli.calls().some((c) => c.startsWith("auth session revoke")) && waited < 5000; waited += 20) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(feed.limits.claude[0]?.windows[0].usedPercent, 42);
+  assert.equal(feed.aiActivity[day][0], 50, "a malformed bucket does not hide valid activity");
+  assert.deepEqual(next.aiActivity, feed.aiActivity, "a summary without buckets leaves the last good reading intact");
 });
+
+for (const [missing, delay] of [["sources", 45_000], ["providers", 1000]]) {
+  test("home: a missing " + missing + " update still publishes usage after " + delay + " ms", async (t) => {
+    const f = makeHome(t);
+    f.close();
+    const configAsked = fakeT3Api(t, f, { sources: [], [missing]: null });
+    const cli = fakeCli(f);
+    // The clock pinned to the day after the fixture's spend: the feed keeps the days counted
+    // back from today, and on the real clock that day would age out of them in time.
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-11-20T12:00:00Z") });
+    const worker = loadWorker(f.home, { t3Cli: cli.path });
+    const publishing = worker.call("home");
+    await configAsked;
+    t.mock.timers.tick(delay);
+    assert.equal(await publishing, true);
+    const feed = JSON.parse(readFileSync(join(f.home, "feeds", "t3plus-home.json"), "utf8"));
+    assert.deepEqual(feed.limits, { claude: [], codex: null, pool: null });
+    assert.deepEqual(feed.spend, { "2026-11-19": { claudeAgent: [1.5, 10] } });
+    t.mock.timers.reset();
+    await worker.call("dispose");
+    // The session's revoke runs on its own: waited for, or it may still write into the home being removed.
+    const revoked = () => cli.calls().some((c) => c.startsWith("auth session revoke"));
+    for (let waited = 0; !revoked() && waited < 5000; waited += 20) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(revoked(), "the session was revoked");
+  });
+}
 
 test("home: a failed read that is not the session's keeps the session for the next publish", async (t) => {
   const f = makeHome(t);
@@ -452,6 +570,30 @@ test("home: a failed read that is not the session's keeps the session for the ne
   await assert.rejects(worker.call("home"), /ECONNREFUSED/);
   await assert.rejects(worker.call("home"), /ECONNREFUSED/);
   assert.deepEqual(cli.calls().map((c) => c.split(" ").slice(0, 3).join(" ")), ["auth session issue"], "one session, reused");
+});
+
+test("bots: full requested lists preserve order, allow missing rows and still refresh latest messages", async (t) => {
+  const f = makeHome(t);
+  f.thread("fill", "[[t3plus:bot:v1]] Backup");
+  f.thread("bad", "Not [[t3plus:bot:v1]] a marker");
+  const ids = Array.from({ length: 64 }, (_, n) => "thread" + n);
+  for (const id of ids) f.thread(id, "Plain");
+  f.close();
+  const worker = loadWorker(f.home);
+  t.after(() => worker.call("dispose"));
+  ids.reverse();
+  assert.equal(await worker.call("bots", { ids }), true);
+  assert.deepEqual(Object.keys(botsFeed(f.home)), ids);
+  assert.equal(await worker.call("bots", { ids }), false);
+  const writer = new DatabaseSync(join(f.home, "t3", "userdata", "statev2.sqlite"));
+  writer.prepare("UPDATE orchestration_v2_projection_threads SET archived_at = 'today' WHERE thread_id = ?").run(ids[0]);
+  writer.prepare("INSERT INTO orchestration_v2_projection_messages (message_id,thread_id,role,created_at,payload_json) VALUES ('a',?,'assistant','today',?)")
+    .run(ids[1], JSON.stringify({ text: "New result" }));
+  writer.close();
+  assert.equal(await worker.call("bots", { ids }), true);
+  const feed = botsFeed(f.home);
+  assert.deepEqual(Object.keys(feed), [...ids.slice(1), "fill"]);
+  assert.equal(feed[ids[1]].text, "New result");
 });
 
 test("bots: only the threads asked for or marked go into the feed, at most 64 (the ones asked for first), in a file only you can read", async (t) => {

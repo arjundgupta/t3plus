@@ -53,6 +53,21 @@ async function framesShown(clock, el, ms = 1000) {
   return seen.size;
 }
 
+test("the Status view releases a detached sidebar and returns with its rows", async () => {
+  const dom = createDom("/env1/a2", sidebar(threadRowHtml({ key: "env1:a2", title: "Review", parent: API, status: "Working" })));
+  const app = await statusApp(dom);
+  const doc = dom.window.document;
+  const inner = doc.querySelector('[data-slot="sidebar-inner"]');
+  const view = doc.querySelector(".t3plus-status-view");
+  inner.remove();
+  app.watcher.flush();
+  assert.equal(view.parentNode, null);
+  doc.body.append(inner);
+  app.watcher.flush();
+  assert.ok(inner.contains(view));
+  assert.ok(viewFace(doc, "env1:a2"));
+});
+
 test("a working face in the Status view keeps moving when the view shows again, and when T3 remounts its sidebar with the view in it", async () => {
   const rows = threadRowHtml({ key: "env1:a2", title: `${M} Metrics bot`, parent: API, status: "Working" });
   const dom = createDom("/env1/zz", sidebar(rows));

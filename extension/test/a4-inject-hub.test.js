@@ -57,8 +57,76 @@ function twoPages(t, { release = { latest: "9.9.9", url: null, checkedAt: Date.n
     for (const win of windows) win.close();
     rmSync(home, { recursive: true, force: true });
   });
-  return { home, keybindings, windows, hub };
+  return { home, keybindings, windows, hub, pages };
 }
+
+test("hub: a feed that changes during injection is delivered when the window is ready, even with the same file time", (t) => {
+  const { home, windows, pages, hub } = twoPages(t);
+  const path = join(home, "feeds/t3plus-threads.json");
+  const write = (title) => {
+    writeFileSync(path + ".tmp", JSON.stringify({ title }));
+    fs.utimesSync(path + ".tmp", 100, 100);
+    renameSync(path + ".tmp", path);
+  };
+  write("old");
+  const first = pages.shift();
+  const { boot, feedTimes } = hub.boot(null);
+  write("new");
+  hub.pushFeeds();
+  assert.equal(JSON.parse(boot.feeds.threads).title, "old");
+  pages.unshift(first);
+  hub.delivered(first.id, feedTimes);
+  assert.equal(windows[0].__t3plusFeeds.threads, windows[1].__t3plusFeeds.threads);
+  write("last");
+  hub.pushFeeds();
+  assert.equal(JSON.parse(windows[0].__t3plusFeeds.threads).title, "last");
+  assert.deepEqual(windows[1].heard, [["threads"], ["threads"]]);
+});
+
+test("hub: a lost window cannot block another window or mark an undelivered update as received", async (t) => {
+  const { home, windows, pages, hub } = twoPages(t);
+  writeFileSync(join(home, "feeds/t3plus-home.json"), "{}");
+  const send = pages[0].send;
+  pages[0].send = () => { throw new Error("window gone"); };
+  hub.pushFeeds();
+  assert.deepEqual(windows[1].heard, [["home"]]);
+  let attempts = 0;
+  pages[0].send = async () => { attempts++; throw new Error("window reloading"); };
+  hub.pushFeeds();
+  await Promise.resolve();
+  assert.equal(attempts, 1);
+  pages[0].send = send;
+  hub.pushFeeds();
+  hub.pushFeeds();
+  for (const win of windows) assert.deepEqual(win.heard, [["home"]]);
+});
+
+test("hub: windows share a single environment retry on slow startup and cache the result", async (t) => {
+  const { home, hub } = twoPages(t);
+  writeFileSync(join(home, "t3/userdata/server-runtime.json"), '{"port":3773}');
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++requests === 1) throw new DOMException("Timed out", "TimeoutError");
+    return Response.json({ environmentId: "local", label: "Current", platform: { machine: "arm64" } });
+  });
+  const [a, b] = await Promise.all([hub.hostEnvironment(), hub.hostEnvironment()]);
+  assert.deepEqual(a, { id: "local", label: "Current", machine: "arm64" });
+  assert.equal(a, b);
+  assert.equal(await hub.hostEnvironment(), a);
+  assert.equal(requests, 2);
+});
+
+test("hub: a stalled environment request retries only once and never outlives a disposed hub", async (t) => {
+  const { home, hub } = twoPages(t);
+  writeFileSync(join(home, "t3/userdata/server-runtime.json"), '{"port":3773}');
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new DOMException("Timed out", "TimeoutError"); });
+  assert.equal(await hub.hostEnvironment(), null);
+  assert.equal(fetch.mock.callCount(), 2);
+  const reading = hub.hostEnvironment();
+  hub.dispose();
+  assert.equal(await reading, null);
+  assert.equal(fetch.mock.callCount(), 3);
+});
 
 test("the hub refreshes on a status change with unchanged keys, and skips a plain reorder", async (t) => {
   const reads = [];
@@ -71,6 +139,21 @@ test("the hub refreshes on a status change with unchanged keys, and skips a plai
   tell(["env:b", "env:a"], true);
   assert.deepEqual(reads, [["a", "b"], ["b", "a"]]);
   await until(() => !hub.debug().running.length);
+});
+
+test("hub: closing a full window frees its slots for the other window, including during a read", async (t) => {
+  const reads = [];
+  const { hub } = twoPages(t, { publishBots: async (ids) => reads.push(ids) });
+  const tell = (id, keys) => hub.onNote({ id }, "[t3plus]" + JSON.stringify({ what: "bots", keys }));
+  tell(1, Array.from({ length: 70 }, (_, n) => "env:first-" + n));
+  tell(2, ["env:open", "env:other"]);
+  hub.forget(1);
+  await until(() => !hub.debug().running.length);
+  assert.equal(reads[0].length, 64);
+  assert.deepEqual(reads.at(-1), ["open", "other"]);
+  hub.forget(2);
+  assert.deepEqual(JSON.parse(hub.debug().botKeys), []);
+  assert.equal(reads.length, 2);
 });
 
 test("hub: new feeds and a keybindings change reach a page the same over the inspector and over the socket", async (t) => {
@@ -115,8 +198,9 @@ test("hub: keybindings.json is watched, not polled: a save in place, an editor's
 test("hub: a newer t3+ found by the daily check reaches a page the same over the inspector and over the socket", async (t) => {
   // Its first check, 20 s after the hub starts, against a stand-in for GitHub.
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-  t.mock.method(globalThis, "fetch", async () => Response.json({ tag_name: "v10.0.0", html_url: "https://github.com/x/t3plus/releases/tag/v10.0.0" }));
-  const { home, windows } = twoPages(t, { release: { latest: "9.9.9", url: null, checkedAt: 0 } });
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ tag_name: "v10.0.0", html_url: "https://github.com/x/t3plus/releases/tag/v10.0.0", body: "ignored" }));
+  const { home, windows, pages } = twoPages(t, { release: { latest: "9.9.9", url: null, checkedAt: 0 } });
+  pages.unshift({ id: 3, send() { throw new Error("window closed"); } });
   t.mock.timers.tick(20_000);
   const release = { latest: "10.0.0", url: "https://github.com/x/t3plus/releases/tag/v10.0.0" };
   for (let i = 0; i < 50 && !windows.every((win) => win.__t3plusBoot.update.latest === "10.0.0"); i += 1) await new Promise((r) => setImmediate(r));
@@ -124,7 +208,11 @@ test("hub: a newer t3+ found by the daily check reaches a page the same over the
     assert.deepEqual({ ...win.__t3plusBoot.update }, release);
     assert.deepEqual(JSON.parse(JSON.stringify(win.heard)), [release], "t3+ told");
   }
-  assert.equal(JSON.parse(readFileSync(join(home, "state/t3plus-update.json"), "utf8")).latest, "10.0.0");
+  const { checkedAt, ...stored } = JSON.parse(readFileSync(join(home, "state/t3plus-update.json"), "utf8"));
+  assert.ok(checkedAt > 0);
+  assert.deepEqual(stored, release);
+  t.mock.timers.tick(3 * 60 * 60 * 1000);
+  assert.equal(request.mock.callCount(), 1, "the next tick still uses the saved release");
 });
 
 test("hub: a bot given a color asks for its project's icon in that color, the last of quick picks once, nothing for a color T3 lacks", async (t) => {

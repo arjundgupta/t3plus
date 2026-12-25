@@ -9,6 +9,8 @@ import { createBuilder, setAttr, setHidden, setText, setVar, uniqueId as id } fr
 import { createBadgeSample, createGlowSwatches, createStatusColorsSample, createSubagentSample, drawStyleFace, glowColorCss, glowSwatch, styleFace } from "./settingsPreviews.js";
 import { ALL, isBaseScope } from "./settingsScopes.js";
 import { inUse } from "./settings.js";
+import { cardAvailability, HOME_CARDS, homeOrder, markWide, mergeOrder } from "./homeWidgets.js";
+import { enableCardDrag } from "./cardDrag.js";
 
 // lucide icons (T3's set) for the scope bar.
 const SVG = 'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
@@ -70,7 +72,7 @@ export function ensurePanelMounted(container, panel) {
  *   scope: { edit, name, live, profiles, devices, own, elsewhere },
  * }
  */
-export function createAppearancePanel(doc, actions, { desktop = false, version = null } = {}) {
+export function createAppearancePanel(doc, actions, { desktop = false, version = null, jobQueue = false } = {}) {
   // The desktop build keeps everything in T3's own storage on this computer, not a browser's.
   const where = desktop ? "on this computer" : "in this browser";
   const h = createBuilder(doc);
@@ -647,9 +649,101 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     for (const [value, el] of styleFaces) drawStyleFace(el, BOT_STYLES[value]);
   };
   const homeToggle = switchButton("Usage widgets", (on) => actions.setHomeWidgets(on));
+  // Keep the preference editable even before a provider reports its limits.
+  const homeCardButtons = HOME_CARDS.map(([key, label]) => {
+    const el = switchButton(label, (on) => actions.setHomeCard(key, on));
+    el.setAttribute("data-t3plus-home-card", key);
+    return [key, el, h("label", { class: "t3plus-home-card-pick" }, [h("span", { text: label }), el])];
+  });
+  // A small copy of the home page's cards as they are set: which show, in what order.
+  // Drag a tile to move its card (the same as dragging a card's header on the home page).
+  const svgNS = "http://www.w3.org/2000/svg";
+  const sketch = (markup) => {
+    const svg = doc.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 100 30");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("class", "t3plus-hp-sketch");
+    svg.innerHTML = markup;
+    return svg;
+  };
+  const poolSketch = (color, d) => sketch(`<path d="${d}L100 30L0 30Z" fill="${color}" fill-opacity="0.35"/><path d="${d}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`);
+  const TILE_ART = {
+    claudePool: () => [h("span", { class: "t3plus-hp-num", text: "67%" }), poolSketch("#d97757", "M0 4L25 6L50 9L75 12L100 14")],
+    claudeSession: () => [h("span", { class: "t3plus-hp-num", text: "73%" }), poolSketch("#d97757", "M0 2L30 6L60 12L72 13")],
+    codexPool: () => [h("span", { class: "t3plus-hp-num", text: "88%" }), poolSketch("#6f9cf5", "M0 3L40 5L70 7L100 9")],
+    activity: () => [
+      h("div", { class: "t3plus-hp-heat" }, Array.from({ length: 36 }, (_, i) => h("span", { "data-level": String([0, 0, 1, 0, 2, 0, 0, 3, 1, 0, 0, 2, 4, 1, 0, 3][(i * 7) % 16]) }))),
+    ],
+    forecast: () => [
+      h("div", { class: "t3plus-hp-bars" }, [
+        h("span", { style: "--w:45%;--p:92%" }),
+        h("span", { style: "--w:33%;--p:60%" }),
+      ]),
+    ],
+    needsYou: () => [
+      h("div", { class: "t3plus-hp-needs" }, [h("span", { "data-tone": "ask" }), h("i", {}), h("span", { "data-tone": "bad" }), h("i", {})]),
+    ],
+    streak: () => [
+      h("span", { class: "t3plus-hp-num", text: "5 days" }),
+      h("div", { class: "t3plus-hp-heat t3plus-hp-strip" }, Array.from({ length: 12 }, (_, i) => h("span", { "data-level": i > 6 || i === 3 ? "3" : "0" }))),
+    ],
+    projects: () => [
+      h("div", { class: "t3plus-hp-bars t3plus-hp-projects" }, [h("span", { style: "--w:90%" }), h("span", { style: "--w:55%" }), h("span", { style: "--w:30%" })]),
+    ],
+    usage: () => [sketch(`<path d="M0 30L45 30L55 22L62 30L75 30L82 4L88 22L93 10L100 28L100 30Z" fill="#d97757" fill-opacity="0.45"/><path d="M0 29.5H100" stroke="currentColor" stroke-opacity="0.5" vector-effect="non-scaling-stroke"/>`)],
+  };
+  const previewTiles = new Map(
+    HOME_CARDS.map(([key, label]) => [
+      key,
+      h("div", { class: "t3plus-hp-tile", "data-t3plus-card": key, title: `Drag to move ${label}` }, [h("span", { class: "t3plus-hp-title", text: label }), ...TILE_ART[key]()]),
+    ]),
+  );
+  const homePreviewGrid = h("div", { class: "t3plus-hp-grid" });
+  const homePreviewEmpty = h("p", { class: "t3plus-hp-empty", text: "No widgets on.", hidden: "" });
+  const homePreview = h("div", { class: "t3plus-hp", "aria-hidden": "true" }, [
+    h("div", { class: "t3plus-hp-composer" }, [h("span", { text: "Ask anything…" }), h("span", { class: "t3plus-hp-send" })]),
+    homePreviewGrid,
+    homePreviewEmpty,
+  ]);
+  let homePreviewOrder = null; // settings.home.order as last shown
+  let homePreviewSignature = null;
+  const previewSorter = enableCardDrag(homePreviewGrid, {
+    item: ".t3plus-hp-tile",
+    handle: ".t3plus-hp-tile",
+    keyOf: (el) => el.getAttribute("data-t3plus-card"),
+    onLive: (grid) => markWide([...grid.children]),
+    onOrder: (keys) => actions.setHomeOrder?.(mergeOrder(homePreviewOrder, keys)),
+  });
+  function updateHomePreview(home, unavailable) {
+    if (!home.widgets) previewSorter.cancel();
+    homePreviewOrder = home.order;
+    if (previewSorter.dragging()) return;
+    const keys = homeOrder(home.order).filter((key) => home[key] !== false && !unavailable[key]);
+    if (!keys.length) {
+      const reason = HOME_CARDS.some(([key]) => home[key] !== false) ? "Waiting for usage limits." : "No widgets on.";
+      if (homePreviewEmpty.textContent !== reason) homePreviewEmpty.textContent = reason;
+    }
+    const signature = keys.join();
+    if (signature === homePreviewSignature) return;
+    homePreviewSignature = signature;
+    const tiles = keys.map((key) => previewTiles.get(key));
+    markWide(tiles);
+    homePreviewGrid.replaceChildren(...tiles);
+    setHidden(homePreviewEmpty, keys.length > 0);
+  }
+  // A provider can be temporarily unavailable without changing the saved switches.
+  const homeCardsNote = h("p", { class: "t3plus-row-desc t3plus-home-card-note", role: "status", "aria-live": "polite", hidden: "" });
+  const homeCardsRow = row({
+    title: "Widgets",
+    description: "Choose what appears below the message box in a new chat. Drag cards in the preview or by their headings on the home page to reorder them.",
+    extra: h("div", { class: "t3plus-home-cards" }, [h("div", { class: "t3plus-home-card-picks", role: "group", "aria-label": "Home widgets" }, homeCardButtons.map(([, , label]) => label)), homeCardsNote, homePreview]),
+    paths: [...HOME_CARDS.map(([key]) => `home.${key}`), "home.order"],
+  });
   const statusColorsToggle = switchButton("Status colors", (on) => actions.setSidebarFeature("statusColors", on));
   const statusBadgesToggle = switchButton("Status badges", (on) => actions.setSidebarFeature("statusBadges", on));
   const settledSearchToggle = switchButton("Settled search", (on) => actions.setSidebarFeature("settledSearch", on));
+  const jobQueueToggle = switchButton("Job queue", (on) => actions.setJobQueue(on));
+  const jobQueueNote = h("p", { class: "t3plus-row-desc", role: "status", "aria-live": "polite", hidden: "" });
   const statusColorsSample = createStatusColorsSample(h);
   const badgeSample = createBadgeSample(h);
   const subagentSample = createSubagentSample(h);
@@ -657,11 +751,12 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
   const subagentShapePick = picker("Subagent shape", (value) => actions.setSidebarFeature("subagentShape", value));
   const subagentColorPick = picker("Subagent color", (value) => actions.setSidebarFeature("subagentColor", value));
   const demoToggle = switchButton("Screenshot mode", (on) => actions.setDemo(on));
+  const progressToggle = switchButton("Progress above the composer", (on) => actions.setProgress?.(on));
   // What t3+ could not find in this T3 version (src/health.js).
   const healthText = h("p", { class: "t3plus-row-desc t3plus-health", role: "status", "aria-live": "polite" });
   const featuresCard = h("div", { class: "t3plus-card" }, [
     row({ title: "Status", extra: healthText }),
-    row({ title: "Profiles only", description: "Turns off everything else: background, glass, bots, usage widgets, bubble color, the Status view and the settled search. Your choices come back when you turn it off.", control: profilesOnlyToggle, shared: true }),
+    row({ title: "Profiles only", description: "Turns off everything else: background, glass, bots, usage widgets, bubble color, the Status view, the settled search and the progress strip. Your choices come back when you turn it off.", control: profilesOnlyToggle, shared: true }),
     row({ title: "Bot rows", description: "Bots get a face and show their latest message.", control: botsToggle, paths: ["sidebar.bots"] }),
     row({ title: "Every thread is a bot", description: `When off, only titles starting with ${DEFAULT_BOT_MARKER} are bots.`, control: botsDefaultToggle, paths: ["sidebar.botsDefault"] }),
     row({ title: "Profiles", description: "Switch with a dot, a two-finger swipe, or Ctrl+Shift+1–9. Right-click a dot to rename it.", control: profilesToggle, shared: true }),
@@ -675,7 +770,10 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
       paths: ["sidebar.subagentShape", "sidebar.subagentColor"],
     }),
     row({ title: "Usage widgets", description: "Usage and limits under the new-thread composer.", control: homeToggle, paths: ["home.widgets"] }),
+    homeCardsRow,
+    row({ title: "Progress above the composer", description: "Show subagents after 20 seconds and follow tasks that report progress in this chat.", control: progressToggle, paths: ["progress.enabled"] }),
     ...(desktop ? [row({ title: "Settled search", description: "Search every settled thread, by title, project or what was said, from under Settled in the sidebar.", control: settledSearchToggle, paths: ["sidebar.settledSearch"] })] : []),
+    ...(jobQueue ? [row({ title: "Job queue", description: "Line up tasks in the sidebar and choose which need your Mac plugged in. All profiles share the queue. Commands can run while T3 is closed.", control: jobQueueToggle, extra: jobQueueNote, shared: true })] : []),
   ]);
 
   // ---------- Changelog ----------
@@ -990,20 +1088,21 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
   }
 
   const focusQuietly = (el) => el?.focus({ preventScroll: true });
+  let visibleBots = [];
+  let previousSearch = "";
   // Up and down the list (the ones the search shows), Home and End: picks as it moves.
   botsList.addEventListener("keydown", (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey) return; // T3's (and the system's) with a modifier
-    const shown = [...botsList.querySelectorAll(".t3plus-bot-pick:not([hidden])")];
-    const at = shown.indexOf(doc.activeElement);
-    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: shown.length - 1 }[e.key];
-    if (to === undefined || !shown.length) return;
+    const at = botEntries.get(doc.activeElement?.dataset.botKey)?.position ?? -1;
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: visibleBots.length - 1 }[e.key];
+    if (to === undefined || !visibleBots.length) return;
     e.preventDefault();
-    const next = shown[Math.max(0, Math.min(shown.length - 1, to))];
+    const next = visibleBots[Math.max(0, Math.min(visibleBots.length - 1, to))].chip;
     setOpenBot(next.dataset.botKey);
     focusQuietly(next);
     next.scrollIntoView?.({ block: "nearest" });
   });
-  botsSearch.addEventListener("input", () => filterBots());
+  botsSearch.addEventListener("input", () => filterBots(true));
   botsSearch.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && botsSearch.value) {
       e.preventDefault(); // clears the search, Settings stays open
@@ -1012,7 +1111,7 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       // Into the list: the bot picked, when it shows; else the first that does.
-      const first = botsList.querySelector('.t3plus-bot-pick[aria-selected="true"]:not([hidden])') ?? botsList.querySelector(".t3plus-bot-pick:not([hidden])");
+      const first = tabStop;
       if (first) {
         setOpenBot(first.dataset.botKey);
         focusQuietly(first);
@@ -1020,25 +1119,31 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     }
   });
   let tabStop = null;
-  let firstShown = null;
   function moveTabStop() {
     const picked = botEntries.get(openBot)?.chip;
-    const next = picked && !picked.hidden ? picked : firstShown;
+    const next = picked && !picked.hidden ? picked : visibleBots[0]?.chip;
     if (next === tabStop) return;
     if (tabStop) tabStop.tabIndex = -1;
     if (next) next.tabIndex = 0;
     tabStop = next;
   }
-  function filterBots() {
+  function filterBots(typing = false) {
     const q = botsSearch.value.trim().toLowerCase();
-    firstShown = null;
-    for (const key of botOrder) {
-      const { bot, chip } = botEntries.get(key);
-      const visible = passes(bot, q);
-      setHidden(chip, !visible);
-      if (visible) firstShown ??= chip;
+    // Only extending a query can safely reuse its results. A changed filter,
+    // reordered list or backspace must consider every bot again.
+    const narrow = typing && previousSearch && q.startsWith(previousSearch);
+    previousSearch = q;
+    const candidates = narrow ? visibleBots : botOrder;
+    const next = [];
+    for (const candidate of candidates) {
+      const entry = narrow ? candidate : botEntries.get(candidate);
+      const visible = passes(entry.bot, q);
+      setHidden(entry.chip, !visible);
+      entry.position = visible ? next.length : -1;
+      if (visible) next.push(entry);
     }
-    setHidden(botsNone, Boolean(firstShown) || !botEntries.size);
+    visibleBots = next;
+    setHidden(botsNone, Boolean(next.length) || !botEntries.size);
     moveTabStop();
   }
 
@@ -1064,6 +1169,7 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     if (drawnBots?.length === list.length && list.every((bot, i) => bot === drawnBots[i])) return;
     const bots = [...list].sort((a, b) => BY_NAME.compare(a.view.label, b.view.label) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const order = bots.map((b) => b.key);
+    let removed = null;
     setHidden(botsBoth, !bots.length);
     if (order.join("\n") !== botOrder.join("\n")) {
       // Moving an item (a rename re-sorts them) would drop its focus: put it back.
@@ -1081,16 +1187,9 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
       );
       if (focused?.isConnected && doc.activeElement !== focused) focusQuietly(focused);
       if (openBot && !botEntries.has(openBot)) {
-        // Forgotten (or gone): the one now in its place is picked, among those the search
-        // shows, and focused if it (or its own item) had the focus.
+        // Wait for updated names and filters before choosing the next visible bot.
         const hadFocus = botSlot.contains(doc.activeElement) || (focusedKey !== null && !botEntries.has(focusedKey));
-        openBot = null;
-        const q = botsSearch.value.trim().toLowerCase();
-        const shown = order.filter((k) => passes(botEntries.get(k).bot, q));
-        const pool = shown.length ? shown : order;
-        const next = pool[Math.min(Math.max(pool.indexOf(order[Math.min(Math.max(openIndex, 0), order.length - 1)]), 0), pool.length - 1)] ?? null;
-        setOpenBot(next);
-        if (hadFocus) focusQuietly(botEntries.get(next)?.chip);
+        removed = { openIndex, hadFocus };
       }
     }
     for (const bot of bots) {
@@ -1103,10 +1202,14 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
       if (entry.chip.title !== tip) entry.chip.title = tip;
       applyAvatarVars(entry.avatar, bot.view);
     }
-    // Always one picked: the first, until another is.
-    if (!openBot && order.length) setOpenBot(order[0]);
-    else if (openBot) botEditor?.update(botEntries.get(openBot).bot);
     filterBots();
+    if (removed) {
+      const next = order.find((key, i) => i >= removed.openIndex && !botEntries.get(key).chip.hidden)
+        ?? visibleBots.at(-1)?.bot.key ?? order[Math.min(removed.openIndex, order.length - 1)];
+      setOpenBot(next);
+      if (removed.hadFocus && next) focusQuietly(visibleBots.length ? botEntries.get(next).chip : botsSearch);
+    } else if (!openBot && order.length) setOpenBot(visibleBots[0]?.bot.key ?? order[0]);
+    else if (openBot) botEditor?.update(botEntries.get(openBot).bot);
     drawnBots = list.slice();
   }
 
@@ -1400,7 +1503,7 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     const only = Boolean(settings.general?.profilesOnly);
     const drawn = inUse(settings);
     setAttr(profilesOnlyToggle, "aria-checked", String(only));
-    for (const el of [backgroundToggle, glassToggle, botsToggle, homeToggle, profilesToggle, settledSearchToggle]) if (el.disabled !== only) el.disabled = only;
+    for (const el of [backgroundToggle, glassToggle, botsToggle, homeToggle, profilesToggle, settledSearchToggle, progressToggle]) if (el.disabled !== only) el.disabled = only;
     setAttr(backgroundToggle, "aria-checked", String(drawn.composerGradient.enabled));
     for (const [value, input] of Object.entries(modeInputs)) input.checked = g.mode === value;
     setHidden(imageRow, g.mode !== "image");
@@ -1461,7 +1564,26 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     for (const [value, input] of Object.entries(botStyleInputs)) input.checked = settings.sidebar.botStyle === value;
     drawStyleFaces();
     setAttr(homeToggle, "aria-checked", String(drawn.home.widgets));
+    setAttr(progressToggle, "aria-checked", String(drawn.progress.enabled));
     setAttr(settledSearchToggle, "aria-checked", String(drawn.sidebar.settledSearch));
+    if (jobQueue && state.jobQueue) {
+      const { on, switching, problem } = state.jobQueue;
+      setAttr(jobQueueToggle, "aria-checked", String(on));
+      jobQueueToggle.disabled = switching || (settings.general.profilesOnly && !on);
+      setText(jobQueueNote, switching ? (on ? "Stopping the queue…" : "Starting the queue. First setup takes a few seconds…") :
+        problem || (settings.general.profilesOnly ? "Profiles only hides the queue. Scheduled work can still run." : ""));
+      setHidden(jobQueueNote, !switching && !problem && !settings.general.profilesOnly);
+    }
+    const unavailable = cardAvailability(state.homeFeed ?? null);
+    for (const [key, el] of homeCardButtons) {
+      setAttr(el, "aria-checked", String(settings.home[key] !== false));
+      setAttr(el, "title", unavailable[key]);
+    }
+    const waiting = HOME_CARDS.filter(([key]) => unavailable[key] && settings.home[key] !== false).map(([, label]) => label);
+    setText(homeCardsNote, waiting.length ? `${waiting.join(", ")} will appear when T3 reports the corresponding limits.` : "");
+    setHidden(homeCardsNote, waiting.length === 0);
+    setHidden(homeCardsRow, !drawn.home.widgets);
+    updateHomePreview(settings.home, unavailable);
     setAttr(statusColorsToggle, "aria-checked", String(settings.sidebar.statusColors));
     setAttr(statusBadgesToggle, "aria-checked", String(settings.sidebar.statusBadges));
     statusColorsSample.update(settings.sidebar.statusColors);
@@ -1496,6 +1618,7 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
      * preview's faces are drawn anew on the way back (the sprite clock let go of them).
      */
     leave: () => {
+      previewSorter.cancel();
       for (const pick of [profilePick, devicePick, subagentShapePick, subagentColorPick]) pick.close();
       previewBotsSignature = "";
       drawnBots = null;

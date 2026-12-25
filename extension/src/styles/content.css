@@ -1005,6 +1005,184 @@ html[data-t3plus-glass] [data-t3plus-surface]:not([data-slot="composer-shell"] *
   border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
 }
 
+/* Settings → t3+ → Widgets: a small copy of the home cards under a composer, in
+   their order; tiles are dragged to reorder (cardDrag.js). */
+.t3plus-home-card-pick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  cursor: pointer;
+}
+.t3plus-home-card-pick:hover {
+  background: var(--contrast-accent, var(--accent));
+}
+.t3plus-home-card-note {
+  margin: 0.5rem 0 0;
+}
+
+.t3plus-hp {
+  margin-top: 0.75rem;
+  padding: 1rem 1.25rem 1.25rem;
+  border-radius: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  background:
+    radial-gradient(60% 55% at 50% 0%, color-mix(in srgb, var(--t3plus-accent, var(--primary)) 28%, transparent), transparent 70%),
+    var(--background);
+  color: var(--foreground);
+  font-size: 11px;
+  user-select: none;
+}
+.t3plus-hp-composer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  max-width: 22rem;
+  margin: 0 auto 0.75rem;
+  padding: 0.5rem 0.5rem 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  background: color-mix(in srgb, var(--card, #111) 80%, transparent);
+  color: var(--muted-foreground);
+}
+.t3plus-hp-send {
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 999px;
+  background: var(--primary);
+}
+.t3plus-hp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.4rem;
+  max-width: 22rem;
+  margin: 0 auto;
+}
+.t3plus-hp-grid > .t3plus-w-wide {
+  grid-column: 1 / -1;
+}
+.t3plus-hp-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-height: 3.6rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  background: color-mix(in srgb, var(--card, #111) 78%, transparent);
+  cursor: grab;
+  touch-action: none;
+}
+.t3plus-hp-title {
+  color: var(--muted-foreground);
+  font-weight: 500;
+}
+.t3plus-hp-num {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.t3plus-hp-sketch {
+  width: 100%;
+  height: 1.1rem;
+  margin-top: auto;
+  overflow: visible;
+}
+.t3plus-hp-heat {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 2px;
+  margin-top: auto;
+}
+.t3plus-hp-heat > span {
+  aspect-ratio: 1;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+.t3plus-hp-heat > span[data-level="1"] { background: color-mix(in srgb, #6f9cf5 40%, transparent); }
+.t3plus-hp-heat > span[data-level="2"] { background: color-mix(in srgb, #6f9cf5 60%, transparent); }
+.t3plus-hp-heat > span[data-level="3"] { background: color-mix(in srgb, #6f9cf5 80%, transparent); }
+.t3plus-hp-heat > span[data-level="4"] { background: #6f9cf5; }
+.t3plus-hp-bars {
+  display: grid;
+  gap: 4px;
+  margin-top: auto;
+}
+.t3plus-hp-bars > span {
+  height: 4px;
+  border-radius: 2px;
+  background:
+    linear-gradient(#d97757, #d97757) 0 0 / var(--w, 50%) 100% no-repeat,
+    linear-gradient(color-mix(in srgb, #d97757 35%, transparent), color-mix(in srgb, #d97757 35%, transparent)) 0 0 / var(--p, 0%) 100% no-repeat,
+    color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+.t3plus-hp-projects > span {
+  background: linear-gradient(color-mix(in srgb, var(--foreground) 55%, transparent), color-mix(in srgb, var(--foreground) 55%, transparent)) 0 0 / var(--w) 100% no-repeat;
+}
+.t3plus-hp-needs {
+  display: grid;
+  grid-template-columns: 0.9rem 1fr;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: auto;
+}
+.t3plus-hp-needs > span {
+  height: 6px;
+  border-radius: 3px;
+  background: #e8964a;
+}
+.t3plus-hp-needs > span[data-tone="bad"] {
+  background: #e5484d;
+}
+.t3plus-hp-needs > i {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--foreground) 30%, transparent);
+}
+.t3plus-hp-strip {
+  grid-template-columns: repeat(12, 1fr);
+}
+.t3plus-hp-empty {
+  margin: 0;
+  text-align: center;
+  color: var(--muted-foreground);
+}
+
+/* A card being dragged (home page and the preview): lifted, above the others. */
+.t3plus-home[data-t3plus-sortable] > .t3plus-w > .t3plus-w-head {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+[data-t3plus-sorting],
+[data-t3plus-sorting] .t3plus-w,
+[data-t3plus-sorting] .t3plus-w-head,
+[data-t3plus-sorting] .t3plus-w-plot,
+[data-t3plus-sorting] .t3plus-hp-tile {
+  cursor: grabbing !important;
+}
+.t3plus-w[data-t3plus-dragging],
+.t3plus-hp-tile[data-t3plus-dragging] {
+  position: relative;
+  z-index: 5;
+  box-shadow: 0 12px 28px rgb(0 0 0 / 0.35);
+  scale: 1.02;
+  opacity: 0.95;
+}
+
+/* Settings → t3+ → Widgets: one toggle per home card, wrapping under the row's text. */
+.t3plus-home-card-picks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+
 .t3plus-button:disabled {
   opacity: 0.5;
   cursor: default;
@@ -1679,6 +1857,7 @@ html[data-t3plus-widgets] [data-chat-composer-overlay="true"][data-t3plus-hero]:
   right: 0;
   box-sizing: border-box;
   max-height: 24rem; /* measured: set inline by app.js */
+  container: t3plus-home / inline-size;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-content: start;
@@ -1695,6 +1874,14 @@ html[data-t3plus-widgets] [data-chat-composer-overlay="true"][data-t3plus-hero]:
 @media (max-width: 760px) {
   .t3plus-home {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* A split pane can be narrow even on a wide desktop. Keep headings and
+   forecasts readable without measuring the composer in JavaScript. */
+@container t3plus-home (max-width: 32rem) {
+  .t3plus-home > .t3plus-w {
+    grid-column: 1 / -1;
   }
 }
 
@@ -3013,6 +3200,198 @@ html[data-t3plus-profile-drag] .t3plus-profile-dot[data-over] {
 }
 
 /* Thread details: what the open thread has cost so far (like T3's Context row). */
+/* ---------- Needs You ---------- */
+/* (The list, not the card: the card itself is .t3plus-w-needs.) */
+.t3plus-w-needs-list {
+  display: grid;
+  gap: 2px;
+  margin: 0.1rem -0.35rem 0;
+  padding: 0;
+  list-style: none;
+}
+.t3plus-w-needs-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas: "word title" "word meta";
+  align-items: center;
+  column-gap: 0.5rem;
+  width: 100%;
+  padding: 0.3rem 0.35rem;
+  border: 0;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.t3plus-w-needs-row:hover,
+.t3plus-w-needs-row:focus-visible {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+.t3plus-w-needs-word {
+  grid-area: word;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: #e8964a;
+  background: color-mix(in srgb, #e8964a 16%, transparent);
+}
+.t3plus-w-needs-word[data-tone="bad"] {
+  color: #e5484d;
+  background: color-mix(in srgb, #e5484d 16%, transparent);
+}
+.t3plus-w-needs-word[data-tone="info"] {
+  color: #6f9cf5;
+  background: color-mix(in srgb, #6f9cf5 16%, transparent);
+}
+.t3plus-w-needs-title {
+  grid-area: title;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.t3plus-w-needs-meta {
+  grid-area: meta;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.t3plus-w-needs-more {
+  margin-top: 0.25rem;
+}
+.t3plus-w-needs-clear {
+  margin: 0.15rem 0 0;
+}
+
+/* ---------- Limit Forecast ---------- */
+.t3plus-w-fc {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 0.15rem;
+}
+.t3plus-w-fc-text {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.3rem;
+}
+.t3plus-w-fc-label {
+  font-weight: 500;
+}
+.t3plus-w-fc-say {
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.t3plus-w-fc-row[data-state="runsOut"] .t3plus-w-fc-say {
+  color: #e5484d;
+}
+.t3plus-w-fc-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+}
+.t3plus-w-fc-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+}
+.t3plus-w-fc-projected {
+  width: var(--projected);
+  background: color-mix(in srgb, var(--fc-color) 32%, transparent);
+}
+.t3plus-w-fc-used {
+  width: var(--used);
+  background: var(--fc-color);
+}
+
+/* ---------- Streak ---------- */
+.t3plus-w-streak-today {
+  margin-top: 0.15rem;
+}
+.t3plus-w-streak-strip {
+  display: grid;
+  /* Squares of at most 1.25rem, spread over the card: a wide card kept them huge. */
+  grid-template-columns: repeat(14, minmax(0, 1.25rem));
+  justify-content: space-between;
+  gap: 3px;
+  margin-top: 0.6rem;
+  border-radius: 0.25rem;
+}
+.t3plus-w-streak-strip:focus-visible {
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
+  outline-offset: 3px;
+}
+.t3plus-w-streak-strip > .t3plus-w-cell {
+  aspect-ratio: 1;
+  cursor: pointer;
+}
+.t3plus-w-streak-strip > .t3plus-w-cell:hover {
+  filter: brightness(1.25);
+}
+/* The day whose numbers the line shows. */
+.t3plus-w-streak-strip > .t3plus-w-cell[data-t3plus-picked] {
+  outline: 2px solid var(--foreground);
+  outline-offset: 1px;
+}
+
+/* ---------- Projects ---------- */
+/* (The list, not the card: the card itself is .t3plus-w-projects.) */
+.t3plus-w-project-list {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.15rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.t3plus-w-project {
+  display: grid;
+  /* Name (up to 12rem), its share (the rest of the row), 7 days, turns. */
+  grid-template-columns: minmax(0, 12rem) minmax(1.5rem, 1fr) auto 4.5rem;
+  align-items: center;
+  gap: 0.75rem;
+}
+.t3plus-w-project-share {
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+.t3plus-w-project-share > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: color-mix(in srgb, #d97757 70%, transparent);
+}
+.t3plus-w-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.t3plus-w-project-days {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 0.9rem;
+}
+.t3plus-w-project-days > span {
+  width: 4px;
+  border-radius: 1px;
+  background: #d97757;
+}
+.t3plus-w-project-days > span[data-zero] {
+  background: color-mix(in srgb, var(--foreground) 14%, transparent);
+}
+.t3plus-w-project-runs {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .t3plus-w-spend {
   display: flex;
   align-items: baseline;
@@ -4250,4 +4629,306 @@ html[data-t3plus-jump-hints] [data-jump-hint]:not(.t3plus-jump-hint) {
   .t3plus-settled-hit:focus-visible {
     outline: 1px solid Highlight;
   }
+}
+
+/* ---------- Progress strip (progressView.js) ----------
+   One glass card hung on T3's composer stack, exactly as wide as the composer,
+   the way T3's own dictation pill hangs (absolute, bottom-full). Tokens are
+   T3's own (--card, --border, --foreground, --muted-foreground, --primary,
+   --success, --warning, --destructive) and t3+'s accent. */
+.t3plus-prog {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 0.5rem);
+  left: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: clip;
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-radius: 0.75rem;
+  /* The home widgets' glass (.t3plus-w). */
+  background-color: color-mix(in srgb, var(--card, #111) 74%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  backdrop-filter: blur(14px) saturate(1.3);
+  color: var(--foreground);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  pointer-events: auto;
+  /* The rows adapt to the strip's own width, not the window's (the details card narrows the composer). */
+  container-type: inline-size;
+  /* Appear and leave: opacity and a 4px rise, t3+'s ease. */
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.t3plus-prog[data-leaving],
+.t3plus-prog[data-entering] {
+  opacity: 0;
+  translate: 0 0.25rem;
+}
+/* T3's dictation pill owns this spot while it is up. */
+.t3plus-prog[data-muted] {
+  opacity: 0;
+  pointer-events: none;
+}
+/* Glass off (Settings, or the system asks for less transparency): a plain card. */
+.t3plus-prog[data-solid] {
+  background-color: var(--card, #111);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+@media (prefers-reduced-transparency: reduce) {
+  .t3plus-prog {
+    background-color: var(--card, #111);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .t3plus-prog {
+    background-color: var(--card, #111);
+  }
+}
+/* "2 more" opened: the list grows in place, then scrolls. */
+.t3plus-prog[data-expanded] {
+  max-height: 9rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.t3plus-prog-list {
+  display: flex;
+  flex-direction: column;
+}
+
+/* One task. Full form (the only task): a text line, then the bar across. */
+.t3plus-prog-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "badge text meta close"
+    "bar   bar  bar  bar"
+    "note  note note note";
+  flex: none;
+  align-items: center;
+  column-gap: 0.5rem;
+  padding: 0.5rem 0.75rem 0.625rem;
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.t3plus-prog-row[data-leaving] {
+  opacity: 0;
+  translate: 0 0.25rem;
+}
+.t3plus-prog-row + .t3plus-prog-row {
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+/* Compact form (two or more tasks): one line each, the bar inline. The rows share the list's
+   columns (subgrid), so every bar starts and ends in the same place: the count and the close
+   button take the widest row's room in every row. */
+.t3plus-prog[data-compact] .t3plus-prog-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 7.5rem minmax(4.75rem, auto) auto;
+  column-gap: 0.5rem;
+}
+.t3plus-prog[data-compact] .t3plus-prog-row,
+.t3plus-prog[data-compact] .t3plus-prog-more {
+  grid-column: 1 / -1;
+}
+.t3plus-prog[data-compact] .t3plus-prog-row {
+  grid-template-columns: subgrid;
+  grid-template-areas: "badge text bar meta close";
+  padding: 0.375rem 0.75rem;
+}
+.t3plus-prog[data-compact] .t3plus-prog-bar {
+  margin-top: 0;
+}
+.t3plus-prog[data-compact] .t3plus-prog-note {
+  display: none;
+}
+/* A narrow strip: compact rows drop the step name and shorten the bar, so the title keeps its room. */
+@container (max-width: 30rem) {
+  .t3plus-prog[data-compact] .t3plus-prog-list {
+    grid-template-columns: auto minmax(0, 1fr) 4.5rem minmax(4.75rem, auto) auto;
+  }
+  .t3plus-prog[data-compact] .t3plus-prog-step {
+    display: none;
+  }
+}
+
+/* The status badge: the sidebar bots' 9x10 pixel sprite (botArt.js botBadge), cells of 1.5px. */
+.t3plus-prog-badge {
+  grid-area: badge;
+  width: 0.84375rem;
+  height: 0.9375rem;
+  background-image: var(--t3plus-prog-badge, none);
+  background-size: calc(var(--t3plus-prog-badge-frames, 1) * 100%) 100%;
+  background-position: var(--t3plus-badge-x, 0%) 0;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+}
+
+.t3plus-prog-text {
+  grid-area: text;
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 0.5rem;
+  white-space: nowrap;
+}
+.t3plus-prog-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+/* What it is doing now: the step's name, or a short status. */
+.t3plus-prog-step {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-foreground);
+}
+.t3plus-prog-step:empty {
+  display: none;
+}
+.t3plus-prog-row[data-state="done"] .t3plus-prog-step {
+  color: var(--success-foreground, var(--success, #10b981));
+}
+.t3plus-prog-row[data-state="failed"] .t3plus-prog-step {
+  color: var(--destructive-foreground, var(--destructive, #ef4444));
+}
+/* T3's warning text color; where a theme has none, the home widgets' stale tone (.t3plus-w-stale). */
+.t3plus-prog-row[data-state="stale"] .t3plus-prog-step {
+  color: var(--warning-foreground, color-mix(in oklab, var(--warning, #d97706) 80%, var(--muted-foreground)));
+}
+
+.t3plus-prog-meta {
+  grid-area: meta;
+  justify-self: end;
+  color: var(--muted-foreground);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+
+/* Dismiss: only on rows that stay (failed, stale). */
+.t3plus-prog-close {
+  grid-area: close;
+  display: grid;
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0 -0.1875rem 0 0;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.t3plus-prog-close:hover {
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+.t3plus-prog-close:focus-visible {
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
+  outline-offset: 1px;
+}
+.t3plus-prog-close svg {
+  width: 0.5625rem;
+  height: 0.5625rem;
+  shape-rendering: crispEdges;
+}
+
+/* The bar: a canvas of square cells on the dither grid (--t3plus-dither-cell),
+   three cells tall, sized in whole cells by progressBar.js. */
+.t3plus-prog-bar {
+  grid-area: bar;
+  display: block;
+  min-width: 0;
+  height: 0.375rem;
+  margin-top: 0.4375rem;
+}
+.t3plus-prog-bar > canvas {
+  display: block;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+/* One more line under a failed task: what the reporter said went wrong. */
+.t3plus-prog-note {
+  grid-area: note;
+  min-width: 0;
+  margin-top: 0.375rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.6875rem;
+  line-height: 1rem;
+}
+
+/* "2 more": the tasks past the third. */
+.t3plus-prog-more {
+  flex: none;
+  padding: 0.25rem 0.75rem 0.3125rem 2.09375rem;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: 0.6875rem;
+  text-align: left;
+  cursor: pointer;
+}
+.t3plus-prog-more:hover {
+  color: var(--foreground);
+}
+.t3plus-prog-more:focus-visible {
+  outline: 2px solid var(--contrast-ring, var(--ring, var(--primary)));
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .t3plus-prog,
+  .t3plus-prog-row {
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .t3plus-prog {
+    border-color: CanvasText;
+    background: Canvas;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* The step list on hover (t3+'s tooltip): the running step reads in the
+   foreground color, steps still to come are muted, a failed task's note in mono. */
+.t3plus-tip-row[data-now] .t3plus-tip-name {
+  color: var(--foreground);
+}
+.t3plus-tip-row[data-todo] .t3plus-tip-value {
+  color: var(--muted-foreground);
+}
+.t3plus-tip-note {
+  margin-top: 0.375rem;
+  color: var(--muted-foreground);
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

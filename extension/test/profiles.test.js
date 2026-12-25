@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { clearBotDecoration } from "../src/bots.js";
 import { STORAGE_KEYS } from "../src/config.js";
 import { createProfiles, normalizeProfiles, PROFILE_COLORS, profileOf } from "../src/profiles.js";
+import { findSidebarFooter } from "../src/sidebar.js";
 import { createDom, createFakeChromeStorage, settle } from "./helpers.js";
 
 // A project-grouped sidebar: folder rows, then each folder's thread rows (T3 renders a
@@ -51,6 +52,93 @@ test("switching profiles opens the thread last open there, and comes back to the
   t.profiles.stop();
 });
 
+test("profiles release a detached sidebar and restore the dots when the list returns", async () => {
+  const t = setup(folder("p/a") + thread("env:a1", "folder:p/a"), TWO);
+  await t.profiles.start();
+  const inner = t.doc.querySelector('[data-slot="sidebar-inner"]');
+  const bar = inner.querySelector(".t3plus-profiles");
+  inner.remove();
+  t.profiles.sync();
+  assert.equal(bar.parentNode, null);
+  t.doc.body.append(inner);
+  t.profiles.sync();
+  assert.ok(inner.contains(bar));
+  t.profiles.stop();
+});
+
+test("the sidebar footer lookup skips the list, follows a nested mobile footer and handles removal", () => {
+  const doc = createDom("/", '<aside><ul></ul><div data-slot="sidebar-footer"></div></aside>').window.document;
+  const inner = doc.querySelector("aside");
+  const footer = inner.lastElementChild;
+  const query = inner.querySelector.bind(inner);
+  inner.querySelector = () => assert.fail("scanned the list for a direct footer");
+  assert.equal(findSidebarFooter(inner), footer);
+  inner.querySelector = query;
+  inner.innerHTML = '<section><div data-sidebar="footer"></div></section>';
+  assert.equal(findSidebarFooter(inner), inner.firstElementChild.firstElementChild);
+  inner.replaceChildren();
+  assert.equal(findSidebarFooter(inner), null);
+  assert.equal(findSidebarFooter(null), null);
+});
+
+test("repeat switches and thread jumps reuse row links across title changes and reindex on immediate reparenting", async () => {
+  const t = setup(folder("p/a") + thread("env:a1", "folder:p/a") + folder("p/b") + thread("env:b1", "folder:p/b") + thread("env:b2", "folder:p/b"), { ...TWO, last: { work: "env:b1" } });
+  await t.profiles.start();
+  const inner = t.doc.querySelector('[data-slot="sidebar-inner"]');
+  const positions = new WeakMap();
+  t.profiles.sync(inner, positions);
+  const all = inner.querySelectorAll.bind(inner);
+  let scans = 0;
+  inner.querySelectorAll = (selector) => {
+    if (selector.includes("[data-thread-item]")) scans++;
+    return all(selector);
+  };
+  const row = t.doc.querySelector('[data-sidebar-row="env:b2"]');
+  row.querySelector("span").textContent = "Updated title";
+  row.setAttribute("aria-label", "Updated title, Working");
+  t.profiles.switchTo("work");
+  t.profiles.sync(inner, positions);
+  const jump = (n) => t.doc.body.dispatchEvent(new t.win.KeyboardEvent("keydown", { code: "Digit" + n, key: String(n), ctrlKey: true, bubbles: true, cancelable: true }));
+  jump(2);
+  assert.equal(t.route(), "/env/b2");
+  t.profiles.switchTo("main");
+  assert.equal(scans, 0, "no full sidebar scan for a title update or visibility change");
+  row.setAttribute("data-sidebar-parent", "folder:p/a");
+  jump(2);
+  assert.equal(t.route(), "/env/b2", "the next key sees the move before observer delivery");
+  t.profiles.sync(inner, positions);
+  assert.ok(!row.closest("[inert]"));
+  assert.equal(scans, 1);
+  t.profiles.switchTo("work");
+  assert.equal(t.route(), "/env/b1", "the remembered thread has moved away");
+  assert.ok(row.closest("[inert]"));
+  t.profiles.stop();
+});
+
+test("the row index follows DOM replacement, key changes and a fading row becoming live", async () => {
+  const t = setup(folder("p/a") + thread("env:a1", "folder:p/a") + folder("p/b") + thread("env:b1", "folder:p/b"), { ...TWO, last: { work: "env:b1" } });
+  await t.profiles.start();
+  const item = t.doc.querySelector('[data-thread-item="env:b1"]');
+  const old = item.firstElementChild;
+  const fresh = old.cloneNode(true);
+  old.replaceWith(fresh);
+  let clicked = 0;
+  fresh.addEventListener("click", () => clicked++);
+  t.profiles.switchTo("work");
+  assert.equal(clicked, 1, "replaced row receives the click");
+  item.setAttribute("aria-hidden", "true");
+  item.setAttribute("inert", "");
+  item.setAttribute("data-thread-item", "env:b2");
+  fresh.setAttribute("data-sidebar-row", "env:b2");
+  t.profiles.switchTo("main");
+  item.removeAttribute("inert");
+  item.removeAttribute("aria-hidden");
+  t.profiles.switchTo("work");
+  assert.equal(t.route(), "/env/b2");
+  assert.equal(clicked, 2);
+  t.profiles.stop();
+});
+
 test("a profile never visited opens its most recent thread: one at work first, then by the age T3 shows", async () => {
   const t = setup(folder("p/a") + thread("env:a1", "folder:p/a") + folder("p/b") + thread("env:b1", "folder:p/b", { age: "3h" }) + thread("env:b2", "folder:p/b", { age: "20m" }) + folder("p/c") + thread("env:c1", "folder:p/c", { age: "2d" }), TWO);
   await t.profiles.start();
@@ -62,6 +150,30 @@ test("a profile never visited opens its most recent thread: one at work first, t
   assert.equal(w.route(), "/env/b2", "a working thread is the most recent");
   t.profiles.stop();
   w.profiles.stop();
+});
+
+test("switching ignores rows T3 is fading out, even with a duplicate key in a different folder", async () => {
+  const departing = thread("env:b1", "folder:p/a", { status: "Working" }).replace("<li ", '<li inert aria-hidden="true" ');
+  const t = setup(folder("p/a") + thread("env:a1", "folder:p/a") + departing + folder("p/b") + thread("env:b1", "folder:p/b") + thread("env:b2", "folder:p/b", { age: "1m" }), { ...TWO, last: { work: "env:b1" } });
+  await t.profiles.start();
+  t.profiles.switchTo("work");
+  assert.deepEqual(t.opened, ["env:b1"], "the live row, still in Work, receives the click");
+  assert.ok(t.doc.querySelector('[aria-hidden="true"][data-thread-item]').hasAttribute("inert"));
+  t.profiles.stop();
+});
+
+test("first visit stops reading statuses once the first active thread wins", async () => {
+  const t = setup(folder("p/a") + thread("env:a1", "folder:p/a") + folder("p/b") + thread("env:b1", "folder:p/b", { status: "Working" }) + thread("env:b2", "folder:p/b"), TWO);
+  await t.profiles.start();
+  const later = t.doc.querySelector('[data-sidebar-row="env:b2"]');
+  const read = later.getAttribute.bind(later);
+  later.getAttribute = (name) => {
+    assert.notEqual(name, "aria-label", "no title or status reads past the winning row");
+    return read(name);
+  };
+  t.profiles.switchTo("work");
+  assert.equal(t.route(), "/env/b1");
+  t.profiles.stop();
 });
 
 test("opening a thread of another profile (⌘K, a link) switches to that profile and keeps the thread open", async () => {
@@ -88,7 +200,31 @@ test("a pinned or settled thread (in every profile): switching still opens the n
   assert.equal(t.route(), "/env/b1");
   t.profiles.switchTo("main");
   assert.equal(t.route(), "/env/pin", "Main's last thread was the pinned one");
+  t.go("/env/b1");
+  assert.equal(t.profiles.state.active, "work", "a link immediately after the pinned thread landed is respected");
   t.profiles.stop();
+});
+
+test("a hidden profile row returning from a fade remains excluded from T3 keyboard navigation", async () => {
+  const t = setup(folder("p/a") + thread("env:a1", "folder:p/a") + folder("p/b") + thread("env:b1", "folder:p/b"), TWO);
+  await t.profiles.start();
+  const item = t.doc.querySelector('[data-thread-item="env:b1"]');
+  assert.ok(item.hasAttribute("inert"));
+  item.setAttribute("aria-hidden", "true");
+  t.profiles.sync();
+  item.removeAttribute("inert");
+  item.removeAttribute("aria-hidden");
+  t.profiles.sync();
+  assert.ok(item.hasAttribute("data-t3plus-profile-off"));
+  assert.ok(item.hasAttribute("inert"));
+  t.profiles.switchTo("work");
+  assert.equal(t.route(), "/env/b1");
+  assert.ok(!item.hasAttribute("inert"));
+  t.profiles.switchTo("main");
+  item.setAttribute("aria-hidden", "true");
+  t.profiles.stop();
+  assert.ok(!item.hasAttribute("data-t3plus-profile-off"));
+  assert.ok(item.hasAttribute("inert"), "stopping profiles leaves T3's departing row alone");
 });
 
 test("a remembered thread in a collapsed folder opens by its address; one moved away or gone falls back to the most recent", async () => {

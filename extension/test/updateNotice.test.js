@@ -117,13 +117,13 @@ test("t3+'s Settings entry carries a dot while an update is out", () => {
   assert.ok(!nav.button.hasAttribute("data-t3plus-update"));
 });
 
-test("the loader checks GitHub at most once a day, keeps only the version and page, and hands them to the page", () => {
+test("the loader uses the latest release endpoint, daily interval and shared update state", () => {
   // inject/hub.js: the part both loaders (main-loader.js and service.mjs) share.
   const loader = readFileSync(new URL("../../inject/hub.js", import.meta.url), "utf8");
   assert.match(loader, /api\.github\.com\/repos\/[\w-]+\/t3plus\/releases\/latest/);
   assert.match(loader, /UPDATE_EVERY = 24 \* 60 \* 60 \* 1000/);
   assert.match(loader, /update: releaseForPage\(\)/);
-  assert.match(loader, /send\(\{ kind: "update", info \}\)/);
+  // a4-inject-hub.test.js checks delivery to both loaders, including a lost window.
   assert.match(readFileSync(new URL("../../inject/page-stub.js", import.meta.url), "utf8"), /__t3plusApp\?\.updateInfo\?\./);
   assert.match(loader, /state\/t3plus-update\.json/);
 });

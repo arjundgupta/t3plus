@@ -2,7 +2,7 @@ import { SIDEBAR_ROW_PREFIX, STORAGE_KEYS, T3PLUS, T3_ATTRS, T3_SELECTORS } from
 import { createNavigation } from "./navigation.js";
 import { themeStamp } from "./color.js";
 import { LOOK, setLook } from "./composer.js";
-import { findSidebarInner, readRowTitle, threadKeyFromPath } from "./sidebar.js";
+import { findSidebarFooter, findSidebarInner, LIVE_FOLDER_ITEM, LIVE_THREAD_ITEM, readRowTitle, threadKeyFromPath } from "./sidebar.js";
 import { readRowStatus } from "./statusView.js";
 import { commandFor, isMac, isStepCommand, isThreadCommand, labelFor, newerT3, resolveRules, threadTarget } from "./threadShortcuts.js";
 import { PROFILE_ICONS, profileIconSvg } from "./profileIcons.js";
@@ -530,7 +530,13 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   let opening = null; // { thread, at }
   const navigation = createNavigation(win, doc);
   function openAfterPaint(id, thread, row = null) {
-    navigation.request({ thread, row, profile: id, valid: () => running && isEnabled() && state.active === id, open: () => navigate(thread) });
+    const previous = pendingThread();
+    navigation.request({
+      thread, row, profile: id,
+      allowArrival: previous ? () => currentThread() === previous : null,
+      valid: () => running && isEnabled() && state.active === id,
+      open: () => navigate(thread),
+    });
   }
   // A switch made where no thread shows (Settings, a draft): coming back to the chat (T3
   // reopens the thread it had) opens the profile's own thread, instead of switching back.
@@ -540,11 +546,15 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   // seen outside any folder since (settled, snoozed, pinned, T3's flat list) has none.
   const threadProjects = new Map();
   const cssEscape = (v) => (win.CSS?.escape ? win.CSS.escape(v) : String(v).replace(/["\\]/g, "\\$&"));
-  const rowOf = (inner, thread) => inner?.querySelector(`${T3_SELECTORS.threadItem}[${T3_ATTRS.threadItem}="${cssEscape(thread)}"] ${T3_SELECTORS.sidebarRow}`) ?? null;
+  function rowOf(inner, thread) {
+    const index = currentIndex(inner);
+    if (index) return index.byKey.get(thread) ?? null;
+    return inner?.querySelector(`${LIVE_THREAD_ITEM}[${T3_ATTRS.threadItem}="${cssEscape(thread)}"] ${T3_SELECTORS.sidebarRow}`) ?? null;
+  }
   /** A draft's row ("draft:<id>"), not a copy of t3+'s. */
   const draftRowOf = (inner, key) => [...(inner?.querySelectorAll(`${DRAFT_ROW}[${T3_ATTRS.sidebarRow}="${cssEscape(key)}"]`) ?? [])].find((el) => !el.closest(`[${T3PLUS.ownedAttr}]`)) ?? null;
   /** Whether `inner` shows T3's list of threads (not Settings' own sidebar, a search's results, or no sidebar at all). */
-  const listShown = (inner) => Boolean(inner?.querySelector(T3_SELECTORS.projectFolderItem) ?? inner?.querySelector(T3_SELECTORS.threadItem));
+  const listShown = (inner) => Boolean(inner?.querySelector(LIVE_FOLDER_ITEM) ?? inner?.querySelector(LIVE_THREAD_ITEM));
   /**
    * The project of a thread row whose data-sidebar-parent is `parent`: its folder's, or, for a
    * row T3 nests under another thread (a fork, a subagent, a side chat), that thread's as
@@ -556,8 +566,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     return parent && !parent.startsWith(SHELF_PREFIX) ? (threadProjects.get(parent) ?? null) : null;
   }
   /** The profile a thread belongs to, or null for one in no folder (pinned, settled, the flat sidebar). */
-  function threadProfile(thread) {
-    const row = rowOf(sidebarInner(), thread);
+  function threadProfile(thread, row = rowOf(sidebarInner(), thread)) {
     // Where T3 shows its row, that decides; else the folder it was seen in (collapsed since).
     const project = row ? parentProject(rowParentOf(row)) : (threadProjects.get(thread) ?? null);
     return project === null ? null : profileOf(state, project);
@@ -565,16 +574,16 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
   /** Most recent first: a thread at work or waiting on you, then by the age T3 shows ("17h"), then list order. */
   function recentThreadOf(id) {
     const inner = sidebarInner();
+    if (!inner) return null;
     let best = null;
-    for (const item of inner?.querySelectorAll(T3_SELECTORS.threadItem) ?? []) {
-      const row = item.querySelector(T3_SELECTORS.sidebarRow);
+    for (const { key, row } of indexRows(inner).rows) {
       const project = parentProject(rowParentOf(row));
       if (project === null || profileOf(state, project) !== id) continue;
       // The status after the title (a title can hold ", "), and the age from T3's slot,
       // never the title itself (a thread titled "3m"). A read only: what a row last showed is
       // the Status view's to keep, and this read has no folder name to tell "Pending" by.
       const { title, titleEl } = readRowTitle(row);
-      const status = readRowStatus({ key: item.getAttribute(T3_ATTRS.threadItem), row, ariaLabel: row.getAttribute("aria-label") ?? "", title }, null, null, false);
+      const status = readRowStatus({ key, row, ariaLabel: row.getAttribute("aria-label") ?? "", title }, null, null, false);
       let age = ACTIVE_STATUSES.has(status) ? 0 : Infinity;
       if (age) for (const el of row.querySelectorAll("span")) {
         if (el.childElementCount || el === titleEl || el.closest(`[${T3PLUS.ownedAttr}]`)) continue;
@@ -584,7 +593,8 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
           break;
         }
       }
-      if (!best || age < best.age) best = { thread: item.getAttribute(T3_ATTRS.threadItem), age };
+      if (!best || age < best.age) best = { thread: key, age };
+      if (age === 0) break; // ties go to the first row, no later one can win
     }
     return best?.thread ?? null;
   }
@@ -597,7 +607,8 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     const inner = sidebarInner();
     let target = getOwn(state.last, id) ?? null;
     if (target) {
-      const owner = threadProfile(target);
+      const row = rowOf(inner, target);
+      const owner = threadProfile(target, row);
       // Moved to another profile since, or gone: its folder is open, yet its row is not there.
       const project = threadProjects.get(target);
       // Its row may be missing because its folder is collapsed (then it opens by address),
@@ -605,7 +616,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       // sidebar): kept. Known folder: that one is open. Unknown (seen in an earlier
       // session): none of the profile's folders is collapsed. Either way the thread is
       // gone: forgotten.
-      const gone = !rowOf(inner, target) && listShown(inner) && (project !== undefined
+      const gone = !row && listShown(inner) && (project !== undefined
         ? Boolean(inner.querySelector(`[${T3_ATTRS.sidebarRow}="${cssEscape(FOLDER_PREFIX + project)}"][aria-expanded="true"]`))
         : ![...inner.querySelectorAll(`${T3_SELECTORS.folderHeader}[aria-expanded="false"]`)].some((h) => profileOf(state, folderProject(h)) === id));
       if ((owner !== null && owner !== id) || gone) {
@@ -676,7 +687,12 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     }
     if (!thread || routeSettled || slide) return;
     const owner = threadProfile(thread);
-    if (owner === null) return; // pinned, settled, not rendered yet: decided when known
+    if (owner === null) {
+      // Pinned and settled threads can finish opening without ever acquiring
+      // an owner. Don't let that pending switch swallow the next link.
+      if (opening?.thread === thread) opening = null;
+      return; // a row not rendered yet can still acquire an owner later
+    }
     routeSettled = true;
     // One this window opened for a switch: not a thread opened from elsewhere. Only the
     // newest such request counts as current; an older one landing late is overtaken.
@@ -1799,7 +1815,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
    *  folder's, null for a draft and for a thread out of any folder (pinned, settled). */
   function profileThreads(withRows = Infinity) {
     const inner = sidebarInner();
-    const items = inner ? [...inner.querySelectorAll(T3_SELECTORS.threadItem)] : [];
+    const items = inner ? indexRows(inner).rows : [];
     if (!items.length) {
       // T3's search shows its results in place of the list, and its keys still jump over
       // the list: the open profile's threads as last listed. Anywhere else with no list
@@ -1820,16 +1836,13 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     // Each row's project, for the rows nested under it (a fork, a subagent): their parent
     // may be a thread drawn since the last sync, not yet in threadProjects.
     const projectOf = new Map();
-    for (const item of items) {
-      if (item.closest(`[${T3PLUS.ownedAttr}]`)) continue;
-      const key = item.getAttribute(T3_ATTRS.threadItem);
-      if (!key || seen.has(key)) continue;
+    for (const { key, row, parent, owned } of items) {
+      if (owned || !key || seen.has(key)) continue;
       seen.add(key);
-      const parent = rowParentOf(item.querySelector(T3_SELECTORS.rowParent));
       const project = projectOf.has(parent) ? projectOf.get(parent) : parentProject(parent);
       projectOf.set(key, project);
       if (!inOpenProfile(project)) continue;
-      rows.push({ key, row: rows.length < withRows ? item.querySelector(T3_SELECTORS.sidebarRow) : null, project });
+      rows.push({ key, row: rows.length < withRows ? row : null, project });
     }
     lastListed = rows.filter((r) => !r.key.startsWith(DRAFT_PREFIX)).map((r) => r.key);
     return rows;
@@ -1839,7 +1852,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
    *  draft T3 does not list, a project page). */
   function currentThreadKey() {
     const inner = sidebarInner();
-    const open = inner?.querySelector(`${T3_SELECTORS.threadItem} ${T3_SELECTORS.sidebarRow}[aria-current="page"]`);
+    const open = inner?.querySelector(`${LIVE_THREAD_ITEM} ${T3_SELECTORS.sidebarRow}[aria-current="page"]`);
     const item = open?.closest(T3_SELECTORS.threadItem);
     if (item) return item.getAttribute(T3_ATTRS.threadItem);
     if (newerRules()) {
@@ -2041,9 +2054,10 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     // T3's own: every row after this one in its whole list (every profile's), nothing settled or
     // snoozed. Not known (null) while T3 draws no list: its search shows in the list's place (and
     // opening a result keeps it), yet T3 still moves by its whole list.
-    const items = [...(sidebarInner()?.querySelectorAll(T3_SELECTORS.threadItem) ?? [])].filter((item) => !item.closest(`[${T3PLUS.ownedAttr}]`));
-    const i = items.findIndex((item) => item.getAttribute(T3_ATTRS.threadItem) === anchor);
-    const t3Next = !items.length ? null : i < 0 ? [] : items.slice(i + 1).map((item) => ({ key: item.getAttribute(T3_ATTRS.threadItem), row: item.querySelector(T3_SELECTORS.sidebarRow) })).filter((r) => !parked(r)).map((r) => r.key);
+    const inner = sidebarInner();
+    const items = inner ? indexRows(inner).rows.filter((item) => !item.owned) : [];
+    const i = items.findIndex((item) => item.key === anchor);
+    const t3Next = !items.length ? null : i < 0 ? [] : items.slice(i + 1).filter((r) => !parked(r)).map((r) => r.key);
     sendNext = { from, anchor, next, t3Next, profile: state.active, at: Date.now() };
     win.clearTimeout(sendTimer);
     sendTimer = win.setTimeout(dropNote, SEND_NEXT_MS);
@@ -2250,12 +2264,86 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     hidAny = false;
     for (const el of doc.querySelectorAll(`[${OFF_ATTR}]`)) {
       el.removeAttribute(OFF_ATTR);
-      el.removeAttribute("inert");
+      if (el.getAttribute("aria-hidden") !== "true") el.removeAttribute("inert");
     }
   }
   function folderList() {
     const inner = sidebarInner();
-    return inner?.querySelector(T3_SELECTORS.projectFolderItem)?.parentElement ?? null;
+    const index = currentIndex(inner);
+    if (index) return index.list;
+    return inner?.querySelector(LIVE_FOLDER_ITEM)?.parentElement ?? null;
+  }
+
+  // Changing profiles toggles visibility, but the native row order and parent
+  // pointers usually stay put. Keep just those links, never titles, statuses,
+  // or which profile owns a project. A click can precede observer delivery,
+  // so drain pending changes before using the index (including after a frame).
+  let index = null;
+  const links = [T3_SELECTORS.threadItem, T3_SELECTORS.projectFolderItem, T3_SELECTORS.sidebarRow, T3_SELECTORS.rowParent].join(", ");
+  function linksChanged(records) {
+    if (!index) return;
+    for (const record of records) {
+      if (record.type === "attributes") {
+        // Only an inert AND aria-hidden row is a departing copy. Ordinary
+        // profile switches set inert alone on the rows that just went out.
+        if (record.attributeName === "inert" && record.target.getAttribute("aria-hidden") !== "true") continue;
+        // A fading row can lose both flags in the same commit.
+        if (record.attributeName === "aria-hidden" && !record.target.matches(`${T3_SELECTORS.threadItem}, ${T3_SELECTORS.projectFolderItem}`)) continue;
+      } else {
+        // Text, avatars and other decorations changing inside a row are fine.
+        const touches = (nodes) => {
+          for (const n of nodes) if (n.nodeType === 1 && (n.matches(links) || n.querySelector(links))) return true;
+          return false;
+        };
+        if (!touches(record.addedNodes) && !touches(record.removedNodes)) continue;
+      }
+      clearIndex();
+      return;
+    }
+  }
+  const indexWatch = win.MutationObserver ? new win.MutationObserver(linksChanged) : null;
+  function clearIndex() {
+    indexWatch?.disconnect();
+    index = null;
+    filtered = null;
+  }
+  function currentIndex(inner) {
+    if (!index || index.inner !== inner) return null;
+    linksChanged(indexWatch.takeRecords());
+    return index;
+  }
+  function indexRows(inner) {
+    const previous = currentIndex(inner);
+    if (previous) return previous;
+    clearIndex();
+    const folders = [];
+    const items = inner.querySelectorAll(LIVE_FOLDER_ITEM);
+    for (const folder of items) {
+      const header = folder.querySelector(T3_SELECTORS.folderHeader);
+      if (!header) continue;
+      const project = folderProject(header);
+      folders.push([folder, project]);
+      seenProjects.add(project);
+    }
+    const rows = [];
+    const byKey = new Map();
+    for (const item of inner.querySelectorAll(LIVE_THREAD_ITEM)) {
+      const key = item.getAttribute(T3_ATTRS.threadItem);
+      const row = item.querySelector(T3_SELECTORS.sidebarRow);
+      const parent = rowParentOf(item.firstElementChild === row && row?.hasAttribute(T3_ATTRS.sidebarParent) ? row : item.querySelector(T3_SELECTORS.rowParent));
+      const owned = Boolean(item.closest(`[${T3PLUS.ownedAttr}]`));
+      rows.push({ item, key, row, parent, owned });
+      if (row && !byKey.has(key)) byKey.set(key, row);
+    }
+    const result = { inner, folders, list: items[0]?.parentElement ?? null, rows, byKey };
+    if (indexWatch) {
+      index = result;
+      indexWatch.observe(inner, {
+        childList: true, attributes: true, subtree: true,
+        attributeFilter: [T3_ATTRS.threadItem, T3_ATTRS.sidebarRow, T3_ATTRS.sidebarParent, T3PLUS.ownedAttr, "data-testid", "aria-hidden", "inert"],
+      });
+    }
+    return result;
   }
 
   // The app replaces positions whenever the list, its order or a parent
@@ -2266,6 +2354,7 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     filtered = null;
     if (found) keepInner(found);
     if (!isEnabled() || !loaded) {
+      if (index) clearIndex();
       if (navigation.pending?.profile != null) navigation.cancel();
       finishLanding?.();
       watchWheel(null);
@@ -2273,23 +2362,26 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
         landNow();
         gesture = null;
       }
-      if (bar.isConnected) bar.remove();
+      if (bar.parentNode) bar.remove();
       tintSky(null);
       setShown(null);
       showAll();
       return;
     }
     const inner = sidebarInner();
-    const footer = inner?.querySelector(T3_SELECTORS.sidebarFooter);
+    const footer = findSidebarFooter(inner);
     watchWheel(inner);
     if (!footer) {
-      if (bar.isConnected) bar.remove();
+      if (index) clearIndex();
+      if (bar.parentNode) bar.remove();
       showAll();
       return;
     }
     if (bar.parentElement !== footer || footer.firstElementChild !== bar) footer.prepend(bar);
     renderDots();
-    if (positions && previous?.positions === positions && previous.state === state && previous.footer === footer && !slide) {
+    const current = indexRows(inner);
+    if (positions && previous?.index === current && (!previous.positions || previous.positions === positions) && previous.state === state && previous.footer === footer && !slide) {
+      previous.positions = positions;
       filtered = previous;
       followRoute();
       return;
@@ -2297,19 +2389,16 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     // Hidden rows are also inert: T3's arrow-key navigation in the sidebar skips
     // [inert] rows, and stopped at a hidden one (display: none takes no focus).
     const hide = (el, off) => {
-      if (el.hasAttribute(OFF_ATTR) === off) return;
+      if (el.hasAttribute(OFF_ATTR) === off) {
+        // A row T3 brings back from a fade may lose inert in the process.
+        if (off && !el.hasAttribute("inert")) el.setAttribute("inert", "");
+        return;
+      }
       el.toggleAttribute(OFF_ATTR, off);
       el.toggleAttribute("inert", off);
       if (off) hidAny = true;
     };
-    const folders = [];
-    for (const folder of inner.querySelectorAll(T3_SELECTORS.projectFolderItem)) {
-      const header = folder.querySelector(T3_SELECTORS.folderHeader);
-      if (!header) continue;
-      const project = folderProject(header);
-      folders.push([folder, project]);
-      seenProjects.add(project);
-    }
+    const { folders, rows } = current;
     if (placeNew(folders.map(([, project]) => project))) return; // saved, and synced again with it
     for (const [folder, project] of folders) hide(folder, profileOf(state, project) !== state.active);
     if (slide?.ghost) refreshCopy(slide);
@@ -2319,11 +2408,9 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
     // stay everywhere.
     // Remember the keyboard order in this same walk. While T3's search is
     // showing instead, keep the previous list for its thread shortcuts.
-    const items = inner.querySelectorAll(T3_SELECTORS.threadItem);
     const listed = new Set();
-    for (const item of items) {
-      const project = parentProject(rowParentOf(item.querySelector(T3_SELECTORS.rowParent)));
-      const thread = item.getAttribute(T3_ATTRS.threadItem);
+    for (const { item, key: thread, parent, owned } of rows) {
+      const project = parentProject(parent);
       if (thread && (threadProjects.get(thread) ?? null) !== project) {
         // Noted again (most recent last, for the bound below), or no more once out of any
         // folder (settled, pinned, T3's flat list): the folder it was in no longer says.
@@ -2335,10 +2422,10 @@ export function createProfiles({ win, doc, area, changedEvent, isEnabled = () =>
       }
       const visible = inOpenProfile(project);
       hide(item, !visible);
-      if (visible && thread && !thread.startsWith(DRAFT_PREFIX) && !item.closest(`[${T3PLUS.ownedAttr}]`)) listed.add(thread);
+      if (visible && thread && !thread.startsWith(DRAFT_PREFIX) && !owned) listed.add(thread);
     }
-    if (items.length) lastListed = [...listed];
-    if (positions) filtered = { positions, footer, state };
+    if (rows.length) lastListed = [...listed];
+    filtered = { index: current, positions, footer, state };
     followRoute();
   }
 

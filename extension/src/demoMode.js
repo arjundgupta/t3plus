@@ -275,8 +275,8 @@ export function createDemoMode(doc) {
    * item), or null: a name ("project", "machine", "branch"), or T3's own words: "title" (covered
    * on its own) and "time" (the time, the status in its place, or the slot holding them).
    */
-  function rowItemKind(item) {
-    if (item.matches(T3_SELECTORS.rowDirTitle)) return "title";
+  function rowItemKind(item, titleEl) {
+    if (item === titleEl) return "title";
     if (item.matches(ROW_TIME)) return "time";
     if (item.matches(T3_SELECTORS.rowItemProject)) return "project";
     if (item.querySelector(T3_SELECTORS.rowItemMachineName)) return "machine";
@@ -327,14 +327,15 @@ export function createDemoMode(doc) {
         continue;
       }
       if (row.getAttribute("role") !== "button") continue;
-      // Every row shape (card, slim, folder) shows its title in an aria-hidden [dir] span.
-      const titleEl = row.querySelector(T3_SELECTORS.rowVisibleDirTitle) ?? row.querySelector(T3_SELECTORS.rowDirTitle);
+      // A card's project may have a direction too, and numeric titles have none.
+      // Read through any stand-ins from the previous pass, as the bot scanner does.
+      const { title, titleEl } = readRowTitle(row, realText);
       if (!row.hasAttribute(T3PLUS.botAttr)) eachText(titleEl, (n) => swap(n, named("title")));
       // The stand-in for the project the row's label names, after the title and status. The
       // title as the sidebar reads it (its real text, not the copy T3 shimmers over a title it
       // is writing anew).
       const labelProject = () => {
-        const real = labelProjectName(row.getAttribute("aria-label") ?? "", readRowTitle(row, realText).title);
+        const real = labelProjectName(row.getAttribute("aria-label") ?? "", title);
         return real ? book.fake("project", real) : "";
       };
       // Card rows keep their lines in a body; project-grouped rows hold them directly.
@@ -358,7 +359,7 @@ export function createDemoMode(doc) {
       // A machine, branch or project on a line above the meta line, or beside a folder row's
       // title (newer builds), told by its markup. Every other item there is T3's own.
       for (const item of body.querySelectorAll(T3_SELECTORS.rowLineItems)) {
-        const kind = rowItemKind(item);
+        const kind = rowItemKind(item, titleEl);
         if (NAME_ITEMS.has(kind)) swapWhole(item, named(kind));
       }
       // A slim row (settled, snoozed) carries its project's badge in its one line;
@@ -384,7 +385,7 @@ export function createDemoMode(doc) {
             continue;
           }
           if (child.nodeType !== 1 || child.getAttribute("aria-hidden") === "true" || child.tagName.toLowerCase() === "svg") continue;
-          const item = rowItemKind(child);
+          const item = rowItemKind(child, titleEl);
           if (item !== "title" && item !== "time") swapWhole(child, named(item ?? kind));
         }
       }

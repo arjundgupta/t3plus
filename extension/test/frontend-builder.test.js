@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -265,6 +265,31 @@ test("builder: a build that fails leaves the last one in place and no half-built
   writeAsar(w.asar, { [`${CLIENT}/index.html`]: "<html><body></body></html>" });
   assert.throws(() => w.build(), /no <head>/);
   assert.deepEqual(readdirSync(w.home), ["frontend"]);
+});
+
+test("builder: an interrupted swap recovers the last complete frontend before rebuilding", (t) => {
+  const w = world(t, { client: CLIENT_FILES });
+  w.build();
+  const dir = join(w.home, "frontend");
+  const ino = statSync(dir).ino;
+  fs.renameSync(dir, join(w.home, "frontend.old"));
+  writeAsar(w.asar, { [`${CLIENT}/assets/index.js`]: "partial update" });
+  assert.throws(() => w.build(), /no index.html/);
+  assert.equal(statSync(dir).ino, ino);
+  assert.deepEqual(readdirSync(w.home), ["frontend"]);
+});
+
+test("refreshBoot: an interrupted write never marks the old service address as current", (t) => {
+  const w = world(t, { client: CLIENT_FILES });
+  w.build();
+  const options = { home: w.home, service: { ...SERVICE, port: 4343 }, bootTemplate: TEMPLATE, hooks: HOOKS };
+  const blocked = join(w.home, "frontend.index.html.next");
+  mkdirSync(blocked);
+  assert.throws(() => refreshBoot(options), { code: "EISDIR" });
+  rmSync(blocked, { recursive: true });
+  assert.equal(frontendState({ bundle: w.bundle, t3Home: w.t3Home, ...options }).upToDate, false);
+  assert.equal(refreshBoot(options), true);
+  assert.match(readFileSync(join(w.home, "frontend/index.html"), "utf8"), /"port":4343/);
 });
 
 test("builder: the page and its scripts are read and changed even when the archive keeps them unpacked", (t) => {

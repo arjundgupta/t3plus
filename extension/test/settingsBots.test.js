@@ -42,6 +42,37 @@ test("bots in a list, A to Z; the first is picked and shown on the right; one at
   assert.deepEqual([...t.doc.querySelectorAll(".t3plus-bot-pick")].filter((c) => c.tabIndex === 0).map((c) => c.dataset.botKey), ["e:3"], "one Tab stop: the one picked");
 });
 
+test("typing narrows the current results, but a rename, paste and backspace restore the right keyboard order", () => {
+  const t = setup();
+  const input = t.doc.querySelector(".t3plus-bots-search");
+  const type = (q) => {
+    input.value = q;
+    input.dispatchEvent(new t.dom.window.Event("input", { bubbles: true }));
+  };
+  const show = (label) => t.show([t.bot("e:1", label), t.bot("e:2", "Report B"), t.bot("e:3", "Read"), t.bot("e:4", "Report C")]);
+  show("New");
+  type("Re");
+  type("Report");
+  assert.deepEqual(names(t), ["Report B", "Report C"]);
+  show("Report A");
+  type("Report ");
+  t.key(input, "ArrowDown");
+  assert.equal(picked(t), "e:1");
+  t.key(t.doc.activeElement, "End");
+  assert.equal(picked(t), "e:4");
+  type("Report CX");
+  type("Report CXY");
+  assert.deepEqual(names(t), []);
+  type("Re");
+  assert.equal(names(t).length, 4);
+  type("read");
+  t.key(input, "ArrowDown");
+  assert.equal(t.doc.activeElement, t.chip("e:3"));
+  type("");
+  t.key(t.doc.activeElement, "ArrowDown");
+  assert.equal(picked(t), "e:1");
+});
+
 test("search narrows the list; Escape clears it (marked handled for T3); ArrowDown goes into the list, arrows pick as they move", () => {
   const t = setup();
   t.show([t.bot("e:1", "Alpha"), t.bot("e:2", "Beta"), t.bot("e:3", "Gamma"), t.bot("e:4", "Alphabet")]);
@@ -103,6 +134,25 @@ test("forgetting the bot picked picks the one now in its place (focus too); the 
   assert.equal(t.doc.activeElement, t.chip("e:1"));
   t.show([]);
   assert.equal(t.doc.querySelector(".t3plus-bots-both").hidden, true, "no bots: no list");
+});
+
+test("forgetting in a filtered list skips hidden neighbours and keeps focus with the displayed results", () => {
+  const t = setup();
+  const [a, b, c, d, e] = ["A work", "B", "C work", "D", "E work"].map((name, i) => t.bot("e:" + i, name));
+  t.show([a, b, c, d, e]);
+  const search = t.doc.querySelector(".t3plus-bots-search");
+  search.value = "work";
+  search.dispatchEvent(new t.dom.window.Event("input", { bubbles: true }));
+  t.chip(c.key).click();
+  t.editor().querySelector("button").focus();
+  t.show([a, b, d, e]);
+  assert.equal(picked(t), e.key, "the next matching bot takes the missing one's place");
+  assert.equal(t.doc.activeElement, t.chip(e.key));
+  t.show([a, b, d]);
+  assert.equal(t.doc.activeElement, t.chip(a.key));
+  t.show([b, d]);
+  assert.deepEqual(names(t), []);
+  assert.equal(t.doc.activeElement, search, "the search is available to change when nothing matches");
 });
 
 test("leaving Settings clears the search; same-named bots read apart by their latest message", () => {

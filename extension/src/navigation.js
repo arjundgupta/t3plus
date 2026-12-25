@@ -13,7 +13,7 @@ export function createNavigation(win, doc) {
     pending.row?.removeAttribute("data-t3plus-opening");
     pending = null;
   }
-  function request({ thread, row, profile, open, valid }) {
+  function request({ thread, row, profile, open, valid, allowArrival }) {
     cancel();
     if (!available()) return open();
     const choice = { thread, row, profile, from: win.location.href };
@@ -22,7 +22,9 @@ export function createNavigation(win, doc) {
     const run = () => {
       if (pending !== choice) return;
       cancel();
-      if (win.location.href === choice.from && (!valid || valid())) open();
+      // An earlier profile switch can land while this request waits for its
+      // frame. Other route changes still supersede the pending destination.
+      if ((win.location.href === choice.from || allowArrival?.()) && (!valid || valid())) open();
     };
     choice.frame = win.requestAnimationFrame(() => win.scheduler.postTask(run, { priority: "user-blocking" }));
     choice.timer = win.setTimeout(run, 60); // a window hidden before its frame

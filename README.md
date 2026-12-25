@@ -6,18 +6,18 @@ Pixel-art bots, profiles, a dithered glow and usage widgets for the T3 Code desk
 
 <img src="media/home.gif" alt="t3+ new-thread page: glow behind a glass composer, usage widgets, bots in the sidebar" width="100%">
 
-[Install](#install) · [Glow](#glow-and-glass) · [Sidebar](#sidebar) · [Usage](#usage) · [Settings](#settings) · [Walkthrough](#walkthrough)
+[Install](#install) · [Glow](#glow-and-glass) · [Sidebar](#sidebar) · [Usage](#usage) · [Progress](#progress) · [Job queue](#job-queue) · [Settings](#settings) · [Walkthrough](#walkthrough)
 
 </div>
 
 ## Install
 
-You need macOS, the T3 Code desktop app and Node 22.2+. Copy this to your coding agent (Claude Code, Codex or T3 Code itself):
+You need macOS, the T3 Code desktop app and Node 22.13+ on the 22.x line or Node 24+. Copy this to your coding agent (Claude Code, Codex or T3 Code itself):
 
 ```text
 Install t3+ for T3 Code on this Mac:
 1. git clone https://github.com/arjundgupta/t3plus ~/.t3plus
-2. sh ~/.t3plus/build.sh   (needs Node 22.2 or newer)
+2. sh ~/.t3plus/build.sh   (use Node 22.13+ on 22.x or Node 24+)
 3. Load it every time T3 Code starts, and start its service:
    mkdir -p ~/Library/LaunchAgents && for job in autostart service; do sed "s#__HOME__#$HOME#g" ~/.t3plus/launchd/com.t3plus.$job.plist > ~/Library/LaunchAgents/com.t3plus.$job.plist && (launchctl bootout gui/$(id -u)/com.t3plus.$job 2>/dev/null; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3plus.$job.plist); done
 4. node ~/.t3plus/t3plus.mjs setup
@@ -111,7 +111,11 @@ Blobs are always moving. They look around, blink and breathe.
 
 ## Usage
 
-Under the new-thread composer: your Codex and Claude pools, a tokens-per-day heatmap and this month's spend. Hover for details.
+Choose individual cards in **Settings → t3+ → Widgets**. Drag a card in the preview or drag its heading on the home page to reorder it. The **Usage widgets** switch hides the whole grid and keeps your choices.
+
+Alongside weekly pools, activity and usage, [five more cards](https://github.com/arjundgupta/t3plus/pull/2) show Claude’s five-hour limit, forecasts at your current pace, chats that need attention, your activity streak and your four busiest projects over seven days. Select a chat to open it or a day to see its usage. Limit cards appear when T3 reports the relevant data.
+
+When accounts reset at different times, the forecast uses each account's pace up to the next reset. It waits for ten minutes of use before estimating a new window. With a usage chart enabled, t3+ also updates the local history after activity in a visible chat.
 
 <img src="media/widgets.gif" alt="Hovering the pool, usage and activity widgets" width="100%">
 
@@ -122,11 +126,38 @@ Under the new-thread composer: your Codex and Claude pools, a tokens-per-day hea
 
 Thread details show the provider's pool and what the thread has cost.
 
-All data is read on your Mac, from T3's database, T3's local API and your Claude and Codex logs. The only network request t3+ makes is a daily check of this repo for a new release.
+Usage data comes from T3's database, T3's local API and your Claude and Codex logs on this Mac. t3+ checks this repo daily for a new release.
 
 </td>
 </tr>
 </table>
+
+## Progress
+
+The strip above the message box automatically shows subagents after 20 seconds. It also shows commands that report progress or run through the queue with this thread as their owner. Completed work turns green and disappears after four seconds. Failures stay until dismissed. Turn the strip off in Settings → t3+ → Progress above the composer.
+
+<img src="media/progress.png" alt="The progress strip above the composer: iOS release dry run, step 4 of 6, Archive" width="100%">
+
+Agents can report work with `~/.t3plus/t3p/t3p`. To use the short command, run `mkdir -p ~/.local/bin && ln -s ~/.t3plus/t3p/t3p ~/.local/bin/t3p` if that directory is on your PATH.
+
+- `t3p run <id> --title "Release dry run" --steps steps.json -- ./release.sh` runs a command and follows it, through a pseudo-terminal so tools still draw their bars. It moves to a step when a line matches that step's pattern (`[{ "name": "Archive", "expectSec": 720, "match": "ARCHIVE" }]`) or on a `::t3p step Archive` line, and reads the command's own `62%` or `[34/120]`. It passes through the exit code. The pseudo-terminal combines stdout and stderr. Add `--no-pty` before `--` to keep them separate.
+- `t3p start`, `step`, `set`, `done` and `fail` report by hand, `t3p follow` reads a log file and `t3p watch` polls a status command.
+- Outside a T3 thread it reports nothing, so a script that uses it still runs anywhere.
+- For agents that prefer tools, `t3p/mcp-server.mjs` is an MCP server with `progress_start`, `progress_update` and `progress_finish`.
+
+Ask your agent to use `t3p` for long builds or test runs. Each report lives in `~/.t3plus/progress`. Keep secrets out of titles, steps and failure messages.
+
+## Job queue
+
+Turn on **Job queue** in Settings → t3+ on a Mac using the custom frontend. It starts off and applies to all profiles on this Mac. First use builds a power monitor with Apple's command line tools.
+
+- Open **Job queue** in the sidebar to add a prompt, choose a project, set priorities and dependencies, or limit how many jobs can run. Right-click a thread to manage its next run.
+- **Plugged in only** lets the queue interrupt a managed turn when you unplug. On power or after a sleep interruption, the agent may receive a follow-up to continue in the same thread. It still needs you for approvals and questions.
+- Pausing stops new starts. Commands run as your user and can continue with T3 closed. Finish or cancel active jobs and switch the queue off in Settings before removing t3+. Profiles only and screenshot mode hide the queue controls without cancelling jobs.
+- Run `~/.t3plus/inject/queue/t3q --help` for command jobs. For example, `t3q run --ac --title Tests -- npm test` queues the tests in the current directory. Adding `--owner "$T3CODE_THREAD_ID"` inside T3 shows progress there and sends the thread a completion message that can start another turn. Job records and logs live under T3's home directory in `queue/`.
+- Work stays local by default. A second Mac is optional and requires t3+ and passwordless SSH. Pair it under Policy. A waiting job assigned to a specific Mac keeps that destination if you change the pairing. To send it elsewhere, choose the new host on the job. Remote jobs can send prompts, arguments and explicitly selected files to that Mac. Use a trusted machine and keep secrets out of jobs.
+
+Thanks to the contributors behind the [queue](https://github.com/arjundgupta/t3plus/pull/7), [progress strip](https://github.com/arjundgupta/t3plus/pull/4) and [sidebar title fix](https://github.com/arjundgupta/t3plus/pull/6).
 
 ## Settings
 

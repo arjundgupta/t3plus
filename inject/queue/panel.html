@@ -1,0 +1,535 @@
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  dialog {
+    width: min(780px, 94vw);
+    max-width: none;
+    height: min(620px, 88vh);
+    max-height: none;
+    margin: auto;
+    padding: 0;
+    background: var(--card);
+    color: var(--foreground);
+    border: 1px solid var(--border);
+    box-shadow: 0 14px 56px #0002;
+    border-radius: 16px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    font: 13px/1.45 var(--font-sans, system-ui);
+    user-select: none;
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog > :not(#list) {
+    flex-shrink: 0;
+    min-width: 0;
+  }
+  dialog::backdrop {
+    background: rgb(15 15 20 / 0.25);
+  }
+  header,
+  footer,
+  nav,
+  .card,
+  .tools,
+  label,
+  .flex,
+  .actions,
+  button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  header,
+  footer,
+  .tools {
+    padding: 12px 18px;
+  }
+  header {
+    gap: 10px;
+    padding-bottom: 8px;
+  }
+  strong {
+    font-weight: 600;
+    font-size: 15px;
+  }
+  .spacer {
+    flex: 1;
+  }
+  button,
+  textarea,
+  input {
+    color: inherit;
+    font: inherit;
+    background: none;
+    border: 1px solid var(--border);
+    padding: 5px 9px;
+    border-radius: 7px;
+    outline-color: var(--ring);
+  }
+  button {
+    cursor: pointer;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  button:hover,
+  .card:hover {
+    background: var(--accent);
+  }
+  button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  button.plain,
+  nav button {
+    border: 0;
+    color: var(--muted-foreground);
+  }
+  button.primary {
+    color: var(--primary-foreground);
+    background: var(--primary);
+    border-color: transparent;
+  }
+  button.primary:hover {
+    opacity: 0.88;
+  }
+  nav {
+    padding: 0 16px;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  nav button.selected,
+  .choices button[aria-pressed=true] {
+    color: var(--foreground);
+    background: var(--accent);
+  }
+  #power,
+  small,
+  footer,
+  .status,
+  .empty,
+  #model {
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  #power {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .tools {
+    border-bottom: 1px solid var(--border);
+  }
+  #filter {
+    width: 100%;
+    font-size: 13px;
+    height: 32px;
+    background: var(--background);
+  }
+  #list {
+    flex: 1;
+    overflow: auto;
+    min-height: 80px;
+    padding: 4px 8px;
+  }
+  .card {
+    padding: 9px 10px;
+    gap: 12px;
+    border-radius: 8px;
+    min-height: 55px;
+  }
+  .meta {
+    min-width: 0;
+    flex: 1;
+  }
+  .title,
+  small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .title {
+    font-weight: 500;
+  }
+  button.title {
+    text-align: left;
+    padding: 0;
+    max-width: 100%;
+    border: 0;
+  }
+  button.title:hover {
+    text-decoration: underline;
+  }
+  .busy,
+  .managed {
+    color: var(--primary);
+  }
+  .actions button {
+    font-size: 12px;
+  }
+  footer {
+    border-top: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  footer input {
+    color: var(--foreground);
+    padding: 3px 6px;
+    width: 3.5rem;
+  }
+  #warning:not(:empty) {
+    padding: 8px 18px;
+    color: var(--destructive);
+    overflow-wrap: anywhere;
+  }
+  #compose {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--background);
+    border-bottom: 1px solid var(--border);
+  }
+  textarea {
+    resize: vertical;
+    min-height: 90px;
+    width: 100%;
+    background: var(--card);
+  }
+  .empty {
+    padding: 40px;
+    text-align: center;
+  }
+  #resources {
+    padding: 0 18px 8px;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #resources:empty {
+    display: none;
+  }
+  #policy {
+    padding: 12px 18px;
+    background: var(--background);
+    border-bottom: 1px solid var(--border);
+  }
+  .fields,
+  #policy {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 8px 10px;
+  }
+  dialog > :is(#policy, #compose) {
+    flex: 1 1 auto;
+    align-content: start;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border-bottom: 0;
+  }
+  /* Give the editor all the space below the header. Keep one scroll area
+     and leave the jobs and their scroll position intact behind it. */
+  dialog:has(:is(#policy, #compose):not([hidden])) > :is(nav, .tools, #list, footer) {
+    display: none;
+  }
+  #compose .submit-row {
+    position: sticky;
+    bottom: -16px;
+    padding: 12px 18px;
+    margin: auto -18px -16px;
+    background: var(--card);
+    border-top: 1px solid var(--border);
+  }
+  #composeOptions summary {
+    cursor: pointer;
+    font-weight: 500;
+    padding-block: 4px;
+  }
+  #composeOptions[open] summary {
+    margin-bottom: 6px;
+  }
+  #compose small {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #compose > * {
+    flex-shrink: 0;
+  }
+  #submitError:empty, #totals:empty {
+    display: none;
+  }
+  #totals, small.reason {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .fields label,
+  #policy label {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  .fields label.check,
+  #policy label.check,
+  .deps label.check {
+    flex-direction: row;
+    align-items: center;
+    color: var(--foreground);
+  }
+  .fields input:not([type="checkbox"]),
+  #policy input:not([type="checkbox"]) {
+    width: 100%;
+    min-width: 0;
+    color: var(--foreground);
+    background: var(--card);
+    padding: 4px 7px;
+  }
+  .choice-field, .remote-config {
+    grid-column: 1 / -1;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .choice-field > span {
+    color: var(--muted-foreground);
+  }
+  .choices, .remote-config .flex {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 4px;
+  }
+  .choices button {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 4px 8px;
+  }
+  .choices button[aria-pressed=true] {
+    border-color: var(--primary);
+  }
+  #project {
+    overflow: auto;
+    max-height: 96px;
+  }
+  #projectSearch {
+    width: 100%;
+    margin-top: 4px;
+  }
+  #policy #remote {
+    flex: 1 1 10rem;
+  }
+  .remote-config small, #warning {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .status, #connection {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #connection { flex: 1 1 140px; }
+  button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  .deps, .details, #compose > *, .fields label {
+    min-width: 0;
+  }
+  .actions, #compose .flex {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .deps {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px 8px;
+    margin: 8px 0 0;
+    display: grid;
+    gap: 4px;
+    max-height: 120px;
+    overflow: auto;
+  }
+  .deps legend {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    padding: 0 4px;
+  }
+  .deps label {
+    font-size: 12px;
+    min-width: 0;
+  }
+  .deps label span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .card {
+    flex-wrap: wrap;
+  }
+  .details {
+    flex-basis: 100%;
+    margin: 2px 0 4px 28px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--background);
+    cursor: default;
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 3px 14px;
+    margin: 0 0 10px;
+    font-size: 12px;
+  }
+  .facts dt {
+    color: var(--muted-foreground);
+  }
+  .facts dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+  }
+  code {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    user-select: text;
+  }
+  .facts dd.path {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    user-select: text;
+  }
+  small.reason {
+    font-style: italic;
+  }
+  progress {
+    display: block;
+    width: 100%;
+    max-width: 260px;
+    height: 4px;
+    margin-top: 4px;
+    accent-color: var(--primary);
+  }
+  .bad {
+    color: var(--destructive);
+  }
+  [hidden] {
+    display: none !important;
+  }
+  svg {
+    flex-shrink: 0;
+  }
+  @media (max-width: 630px) {
+    .card {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .meta {
+      min-width: 50%;
+    }
+    .actions {
+      width: 100%;
+    }
+    header {
+      flex-wrap: wrap;
+    }
+    .details {
+      margin-left: 0;
+    }
+    #connection, #power {
+      flex-basis: 100%;
+    }
+    #power { order: 1; }
+  }
+</style>
+<dialog aria-label="Job queue">
+  <header>
+    <strong id="heading">Job queue</strong>
+    <div class="spacer"></div>
+    <span id="power">Connecting…</span
+    ><button id="policyToggle" aria-expanded="false" aria-controls="policy" disabled>
+      Policy</button
+    ><button id="new" aria-expanded="false" aria-controls="compose" disabled>+ New job</button
+    ><button class="plain" id="close" aria-label="Close job queue">✕</button>
+  </header>
+  <div id="resources"></div>
+  <section hidden id="policy" aria-label="Scheduling policy">
+    <div class="choice-field"><span>Scheduling mode</span><div id="profile" class="choices" role="group" aria-label="Scheduling mode"></div></div>
+    <label
+      ><span>Compute slots</span><input id="slots" type="number" min="1" max="32"
+    /></label>
+    <label
+      ><span>Browser slots</span
+      ><input id="browsers" type="number" min="1" max="16"
+    /></label>
+    <label
+      ><span>CPU limit %</span
+      ><input id="cpuLimit" type="number" min="10" max="100"
+    /></label>
+    <label
+      ><span>Battery floor %</span
+      ><input id="batteryFloor" type="number" min="0" max="100"
+    /></label>
+    <label class="check"><input id="adaptive" type="checkbox" />Adaptive</label>
+    <div class="remote-config">
+      <label for="remote">Second Mac (SSH host)</label>
+      <small id="remoteNote">Connect only to a Mac you trust with t3+ installed and SSH set up. Auto and remote jobs can send prompts, commands and selected files there to run.</small>
+      <div class="flex">
+        <input id="remote" type="text" maxlength="255" placeholder="name.local" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="remoteNote" />
+        <button id="pair" disabled>Connect</button>
+        <button id="unpair" hidden>Disconnect</button>
+      </div>
+      <small id="paired" role="status"></small>
+    </div>
+  <small id="totals" style="grid-column:1/-1"></small></section>
+  <section hidden id="compose">
+    <div class="choice-field">
+      <span>Project</span>
+      <input id="projectSearch" hidden type="search" aria-label="Filter projects" placeholder="Find a project" />
+      <div class="choices" role="group" id="project" aria-label="Project"></div>
+      <small id="projectEmpty" hidden>No matching projects</small>
+    </div>
+    <textarea
+      id="prompt"
+      maxlength="16000"
+      placeholder="What should the agent do?"
+      aria-label="Job prompt"
+    ></textarea>
+    <small id="model"></small>
+    <details id="composeOptions">
+      <summary>Scheduling and dependencies</summary>
+      <div id="composeFields"></div>
+    </details>
+    <small>For terminal commands, use <code>~/.t3plus/inject/queue/t3q</code>.</small>
+    <small id="submitError" class="reason bad" role="alert"></small>
+    <div class="flex submit-row">
+      <label><input id="ac" type="checkbox" checked />Plugged in only</label>
+      <div class="spacer"></div>
+      <button id="submit" class="primary" disabled>Add to queue</button>
+    </div>
+  </section>
+  <nav id="tabs" aria-label="Job queue views"></nav>
+  <div class="tools">
+    <input
+      type="search"
+      placeholder="Search threads, projects or machines"
+      aria-label="Search threads"
+      id="filter"
+    />
+  </div>
+  <div id="warning" role="alert"></div>
+  <div id="list"></div>
+  <footer>
+    <span id="connection"></span>
+    <div class="spacer"></div>
+    <label>Max active threads<input type="number" min="1" max="8" id="limit" disabled /></label
+    ><button id="pause" disabled>Pause starts</button>
+  </footer>
+</dialog>

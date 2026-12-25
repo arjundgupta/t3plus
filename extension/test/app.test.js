@@ -46,6 +46,28 @@ test("panel mounts after T3's last Appearance section and only on that route", a
   app.stop();
 });
 
+test("Settings remembers the Settled shelf after the sidebar is removed, before the bot feed arrives", async () => {
+  const row = threadRowHtml({ key: "env1:a1", title: "Archived work", parent: "shelf:settled" });
+  const dom = createDom("/env1/a1", `<div data-slot="sidebar-inner"><ul>${row}</ul></div>`);
+  const storage = createFakeChromeStorage();
+  storage.area.data.set(STORAGE_KEYS.settings, { sidebar: { bots: true, botsDefault: true } });
+  const { app } = createApp(dom, storage);
+  await app.start();
+  const doc = dom.window.document;
+  doc.body.replaceChildren();
+  app.watcher.flush();
+  assert.equal(app.state.bots[0].thread.row, undefined);
+  dom.window.history.pushState({}, "", "/settings/appearance");
+  doc.body.innerHTML = T3_APPEARANCE_HTML;
+  app.watcher.flush();
+  const panel = panelIn(doc);
+  const entry = panel.querySelector('.t3plus-bot-pick[data-bot-key="env1:a1"]');
+  panel.querySelector('.t3plus-bots-chip[data-value="active"]').click();
+  assert.equal(entry.hidden, true);
+  panel.querySelector('.t3plus-bots-chip[data-value="settled"]').click();
+  assert.equal(entry.hidden, false);
+});
+
 test("panel does not mount on other pages that happen to share section ids", async () => {
   const dom = createDom("/settings/general", T3_APPEARANCE_HTML);
   const { app } = createApp(dom);

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
+import { clearBotDecoration } from "../src/bots.js";
+import { STORAGE_KEYS } from "../src/config.js";
 import { createSettledSearch, SEARCHING_ATTR } from "../src/settledSearch.js";
+import { createApp, createDom, createFakeChromeStorage, settle, sidebarHtml } from "./helpers.js";
 
 // T3's list with its Settled shelf: the header, its placeholder, two settled rows and "Show more".
 function setup(t, { expanded = true } = {}) {
@@ -55,7 +58,7 @@ test("settled search: under T3's Settled header while that shelf is open; coales
   assert.deepEqual(s.opened, ["e:9", "e:1"], "a click opens that one; Enter in the field, the first");
 });
 
-test("a newer search keeps the previous hits in place until its own reply and never opens an outdated result on Enter", (t) => {
+test("a newer search keeps the previous hits in place without opening outdated results by key or click", (t) => {
   const s = setup(t);
   s.sync();
   s.type("re");
@@ -63,18 +66,86 @@ test("a newer search keeps the previous hits in place until its own reply and ne
   const first = s.asked[0].id;
   s.search.receive({ id: first, results: [{ key: "e:1", title: "Review" }] });
   const hit = s.search.element.querySelector(".t3plus-settled-hit");
+  const input = s.search.element.querySelector("input");
+  input.focus();
   s.type("repo");
   s.search.receive({ id: first, results: [] });
   assert.equal(s.search.element.querySelector(".t3plus-settled-hit"), hit);
+  assert.ok(hit.closest("[inert]"), "previous results can no longer receive keyboard focus or a pending click");
   s.key("Enter");
+  hit.click();
   assert.deepEqual(s.opened, []);
+  s.key("ArrowDown");
+  assert.equal(s.doc.activeElement, input);
   t.mock.timers.tick(0);
   s.search.receive({ id: s.asked[1].id, results: [{ key: "e:2", title: "Reports" }] });
+  assert.equal(s.search.element.querySelector(".t3plus-settled-hit").closest("[inert]"), null);
+  hit.click();
   s.key("Enter");
   assert.deepEqual(s.opened, ["e:2"]);
   s.type("a".repeat(300));
   t.mock.timers.tick(0);
   assert.equal(s.asked[2].query.length, 200, "stays within the loader's limit");
+});
+
+test("search releases a detached sidebar while keeping the query for its replacement", (t) => {
+  const s = setup(t);
+  const old = s.list.parentElement;
+  const replacement = old.cloneNode(true);
+  s.sync();
+  s.type("report");
+  t.mock.timers.tick(0);
+  old.remove();
+  s.search.sync({ inner: null, enabled: true });
+  assert.equal(s.search.element.parentNode, null);
+  assert.ok(!s.list.hasAttribute(SEARCHING_ATTR));
+  s.search.receive({ id: s.asked[0].id, results: [{ key: "e:2", title: "Report" }] });
+  s.doc.body.append(replacement);
+  s.search.sync({ inner: replacement, enabled: true });
+  assert.equal(replacement.querySelector("input").value, "report");
+  assert.ok(replacement.querySelector("ul").hasAttribute(SEARCHING_ATTR));
+  assert.deepEqual(s.hits(), ["Report"]);
+});
+
+test("bot cleanup leaves the search in place and composition keys stay in the field", (t) => {
+  const s = setup(t);
+  s.sync();
+  s.type("レ");
+  t.mock.timers.tick(0);
+  s.search.receive({ id: s.asked[0].id, results: [{ key: "e:1", title: "レビュー" }] });
+  const input = s.search.element.querySelector("input");
+  input.focus();
+  clearBotDecoration(s.list);
+  assert.equal(s.doc.activeElement, input);
+  for (const key of ["Enter", "Escape"]) input.dispatchEvent(new s.win.KeyboardEvent("keydown", { key, isComposing: true, bubbles: true }));
+  assert.equal(input.value, "レ");
+  assert.deepEqual(s.opened, []);
+});
+
+test("screenshot mode clears Settled searches and never displays late hits", async () => {
+  const storage = createFakeChromeStorage();
+  storage.area.data.set(STORAGE_KEYS.settings, { sidebar: { settledSearch: true } });
+  const dom = createDom("/env1/x1", sidebarHtml().replace("</ul>", `<li data-testid="sidebar-settled-header"><button data-sidebar-row="shelf:settled" aria-expanded="true">Settled</button></li></ul>`));
+  const { app } = createApp(dom, storage, { desktop: true });
+  await app.start();
+  app.watcher.flush();
+  const doc = dom.window.document;
+  const input = doc.querySelector(".t3plus-settled-input");
+  input.value = "private words";
+  input.dispatchEvent(new dom.window.Event("input"));
+  app.settledResults({ id: 1, results: [{ key: "e:1", title: "Private title", snippet: "Private preview" }] });
+  assert.equal(doc.querySelector(".t3plus-settled-hit-title").textContent, "Private title");
+  await app.actions.setDemo(true);
+  await settle();
+  app.watcher.flush();
+  app.settledResults({ id: 1, results: [{ key: "e:2", title: "Private late reply" }] });
+  assert.equal(doc.querySelector(".t3plus-settled-search"), null);
+  await app.actions.setDemo(false);
+  await settle();
+  app.watcher.flush();
+  assert.equal(doc.querySelector(".t3plus-settled-input").value, "");
+  assert.equal(doc.querySelector(".t3plus-settled-hit"), null);
+  app.stop();
 });
 
 test("settled search: nothing matching says so; Escape clears it and T3's rows are back; closing the shelf or turning it off clears it", (t) => {

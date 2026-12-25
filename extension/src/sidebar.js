@@ -4,9 +4,20 @@ import { NON_THREAD_ROUTE_SEGMENTS, SIDEBAR_ROW_PREFIX, T3_SELECTORS, T3PLUS, se
 // or re-parents T3's rows; bot rows are decorated in place (bots.js).
 
 const INNER_HOOKS = selectorParts(T3_SELECTORS.sidebarInner);
-const ROWS = `${T3_SELECTORS.threadItem}, ${T3_SELECTORS.projectFolderItem}`;
+// T3 keeps departing rows as inert, hidden copies while they fade out.
+// Profile and Status filters also use inert on live rows, without aria-hidden.
+const LIVE = ':not([inert][aria-hidden="true"])';
+export const LIVE_THREAD_ITEM = T3_SELECTORS.threadItem + LIVE;
+export const LIVE_FOLDER_ITEM = T3_SELECTORS.projectFolderItem + LIVE;
+const ROWS = `${LIVE_THREAD_ITEM}, ${LIVE_FOLDER_ITEM}`;
 const holdsRows = (inner) => inner.querySelector(ROWS) !== null;
 const DOCUMENT_POSITION_PRECEDING = 2;
+
+/** The footer usually follows the entire row list. Some builds wrap it. */
+export function findSidebarFooter(inner) {
+  const last = inner?.lastElementChild;
+  return last?.matches(T3_SELECTORS.sidebarFooter) ? last : inner?.querySelector(T3_SELECTORS.sidebarFooter) ?? null;
+}
 
 /**
  * The thread sidebar: the first sidebar-inner in the page that holds thread rows
@@ -94,41 +105,47 @@ function ownText(span, text) {
 export function readRowTitle(row, textOf = null) {
   const text = (el) => (textOf ? textOf(el) : (el.textContent ?? ""));
   const srOnly = row.querySelector(T3_SELECTORS.rowSrOnlyTitle);
-  let title = srOnly ? text(srOnly) : "";
-  let titleEl = null;
+  const title = srOnly ? text(srOnly) : "";
   if (title) {
     for (const span of row.querySelectorAll(T3_SELECTORS.rowVisibleTitle)) {
-      if (span.childElementCount === 0 && text(span) === title) {
-        titleEl = span;
-        break;
+      if (span.childElementCount === 0 && text(span) === title && !span.matches(T3_SELECTORS.rowItemProject)) {
+        return { title, titleEl: span };
       }
     }
   }
-  if (!titleEl) {
-    // T3's project-grouped rows have no sr-only copy: the visible [dir] span is the title.
-    const span = row.querySelector(T3_SELECTORS.rowDirTitle);
-    const value = span && onlyHiddenChildren(span) ? ownText(span, text) : null;
-    if (value !== null && (!title || value === title)) {
-      titleEl = span;
-      title ||= value;
-    }
+  const label = row.getAttribute("aria-label") ?? "";
+  const matches = (value) => value.trim() && (label === value || label.startsWith(`${value}, `));
+  // A card can put its project before the title and its machine after it.
+  // Prefer the accessible title, even when the visible title has no dir.
+  let fallback = null;
+  let best = null;
+  for (const span of row.querySelectorAll(T3_SELECTORS.rowDirTitle)) {
+    // A project's text can be identical to the title. It remains a project even
+    // when T3 renders it first, with the same direction as the title.
+    if (!onlyHiddenChildren(span) || span.matches(T3_SELECTORS.rowItemProject)) continue;
+    const value = ownText(span, text);
+    if (title ? title !== value : !value.trim()) continue;
+    if (span.closest(`[${T3PLUS.ownedAttr}], ${T3_SELECTORS.rowTitleShimmer}`)) continue;
+    if (title) return { title, titleEl: span };
+    fallback ??= { title: value, titleEl: span };
+    // The project can itself be the first word of a comma-separated title.
+    if ((!best || value.length > best.title.length) && matches(value)) best = { title: value, titleEl: span };
   }
-  if (!titleEl && !title) {
+  if (best) return best;
+  if (title || label) {
     // T3 leaves dir off a title with no letter in it ("2025", only emoji): then the
     // title is the plain span the row's label ("<title>, <status>, <project>") starts with.
     // Not the copy T3 shimmers over a title it is writing anew: the span it lies in.
-    const label = row.getAttribute("aria-label") ?? "";
     for (const span of row.querySelectorAll("span")) {
-      if (!onlyHiddenChildren(span) || span.hasAttribute("role") || span.closest(`[${T3PLUS.ownedAttr}], ${T3_SELECTORS.rowTitleShimmer}`)) continue;
+      if (span === srOnly || span.hasAttribute("role") || !onlyHiddenChildren(span) || span.matches(T3_SELECTORS.rowItemProject)) continue;
       const value = ownText(span, text);
-      if (value.trim() && (label === value || label.startsWith(`${value}, `))) {
-        titleEl = span;
-        title = value;
-        break;
-      }
+      if (title ? title !== value : !matches(value) || (best && value.length <= best.title.length)) continue;
+      if (span.closest(`[${T3PLUS.ownedAttr}], ${T3_SELECTORS.rowTitleShimmer}`)) continue;
+      best = { title: value, titleEl: span };
+      if (title) break;
     }
   }
-  return { title, titleEl };
+  return best ?? fallback ?? { title, titleEl: null };
 }
 
 /** "/<environmentId>/<threadId>" -> "<environmentId>:<threadId>", else null. */

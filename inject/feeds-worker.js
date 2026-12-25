@@ -109,13 +109,13 @@ function isNewerT3(migration, version = t3Version()) {
 }
 
 /** Markdown to one plain line: drop code fences, links, emphasis and headings. */
-function plain(text) {
+function plain(text, preview = true) {
   let t = String(text ?? "").replace(/```[\s\S]*?```/g, " ");
-  // A preview's worth of what is left: the rules below scan ahead from each mark, which
-  // over a 60 KB line took seconds, and only MAX_TEXT characters are kept in the end.
-  t = t.trimStart().slice(0, 16 * MAX_TEXT);
-  t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
-  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  if (preview) t = t.trimStart().slice(0, 16 * MAX_TEXT);
+  // Settled searches the entire message. Stop each label at the next
+  // opening bracket too, so a line full of '[' takes one linear pass.
+  t = t.replace(/!\[[^\[\]]*\]\([^)]*\)/g, " ");
+  t = t.replace(/\[([^\[\]]+)\]\([^)]*\)/g, "$1");
   t = t.replace(/`([^`]*)`/g, "$1");
   // Emphasis within a line, and not too long; "_" only at a word's edges, as in CommonMark
   // (user_id and snake_case_name keep theirs).
@@ -123,6 +123,7 @@ function plain(text) {
   t = t.replace(/(?<![\p{L}\p{N}_])(__|_)(?=\S)([^\n]{1,200}?)(?<=\S)\1(?![\p{L}\p{N}_])/gu, "$2");
   t = t.replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)/gm, "");
   t = t.replace(/\s+/g, " ").trim();
+  if (!preview) return t;
   const chars = [...t];
   return chars.length > MAX_TEXT ? chars.slice(0, MAX_TEXT - 1).join("") + "…" : t;
 }
@@ -532,18 +533,21 @@ function spendFor(conn, threadIds) {
   }
   const now = Date.now();
   const out = {};
-  const sessions = conn.prepare("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?");
+  // Fetch the up-to-64 requested session lists in one read. A database
+  // without a provider-thread index otherwise scanned all sessions per bot.
+  const sessions = conn.prepare(`SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`);
+  const byThread = new Map(threadIds.map((id) => [id, new Set()]));
+  for (const row of sessions.iterate(...threadIds)) {
+    const ref = json(row.payload_json)?.nativeThreadRef;
+    if (ref?.nativeId && ref?.driver) byThread.get(row.thread_id)?.add(ref.driver + ":" + ref.nativeId);
+  }
   // The Codex logs, listed once for every session looked up in this publish.
   let codexListed = null;
   const codex = () => (codexListed ??= codexLogs());
   for (const threadId of threadIds) {
     let usd = 0;
     let tokens = 0;
-    const refs = new Set();
-    for (const row of sessions.all(threadId)) {
-      const ref = json(row.payload_json)?.nativeThreadRef;
-      if (ref?.nativeId && ref?.driver) refs.add(ref.driver + ":" + ref.nativeId);
-    }
+    const refs = byThread.get(threadId);
     // A thread with a session on a refused provider has no spend (its logs are not read).
     if ([...refs].some((ref) => notRead.has(ref.slice(0, ref.indexOf(":"))))) continue;
     let entry = spendCache[threadId] || { files: {}, agg: {} };
@@ -555,14 +559,25 @@ function spendFor(conn, threadIds) {
       files.push(...withSubagents(fileIndex.get(ref).files, nativeId));
     }
     // Oldest log first: a resumed session's copies are then the ones skipped.
-    const sized = files.map(([kind, file]) => { try { const st = fs.statSync(file); return { kind, file, size: st.size, born: st.birthtimeMs || st.mtimeMs }; } catch { return null; } }).filter(Boolean).sort((a, b) => a.born - b.born);
-    // A log that shrank (rewritten) means reading this thread again from the start.
-    if (sized.some(({ file, size }) => (entry.files[file]?.offset || 0) > size)) entry = { files: {}, agg: {} };
-    for (const { kind, file, size } of sized) {
+    const sized = files.map(([kind, file]) => {
+      try {
+        const st = fs.statSync(file);
+        return { kind, file, size: st.size, born: st.birthtimeMs || st.mtimeMs, identity: st.dev + ":" + st.ino, modified: st.mtimeMs };
+      } catch { return null; }
+    }).filter(Boolean).sort((a, b) => a.born - b.born);
+    // Rotating a log can replace it with a larger one. A rewrite in place
+    // can also change the usage without moving the end of the file.
+    if (sized.some(({ file, size, identity, modified }) => {
+      const f = entry.files[file];
+      return f && (f.offset > size || (f.identity && f.identity !== identity) || (f.offset === size && f.modified != null && f.modified !== modified));
+    })) entry = { files: {}, agg: {} };
+    for (const { kind, file, size, identity, modified } of sized) {
       const f = (entry.files[file] ||= {});
       const from = f.offset;
       try { (kind === "claude" ? readClaude : readCodex)(file, entry, f, size); } catch {}
-      if (f.offset !== from) spendDirty = true;
+      if (f.offset !== from || f.identity !== identity || f.modified !== modified) spendDirty = true;
+      f.identity = identity;
+      f.modified = modified;
     }
     // Daily, so this alone rewrites the cache once a day at most.
     if (now - (entry.seenAt || 0) > 86400000) {
@@ -586,14 +601,54 @@ function spendFor(conn, threadIds) {
 /** The statements subagents() runs for each bot, prepared once per publish. */
 const subagentQueries = (conn) => ({
   latest: conn.prepare("SELECT run_id FROM orchestration_v2_projection_subagents WHERE thread_id = ? ORDER BY started_at DESC LIMIT 1"),
-  run: conn.prepare("SELECT status, payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND run_id = ? ORDER BY started_at"),
+  // completed_at: when one ended, for the progress strip's times (NULL where T3's table has no such column).
+  run: conn.prepare(`SELECT status, started_at, ${hasColumn(conn, "orchestration_v2_projection_subagents", "completed_at") ? "completed_at" : "NULL AS completed_at"}, payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND run_id = ? ORDER BY started_at`),
 });
-function subagents(queries, threadId) {
+/** Whether T3's table has this column (its schema differs between versions). */
+function hasColumn(conn, table, column) {
+  try {
+    return Boolean(conn.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column));
+  } catch {
+    return false;
+  }
+}
+function readSubagents(queries, threadId, entry) {
   const latest = queries.latest.get(threadId);
-  if (!latest) return [];
+  if (!latest) return;
   const rows = queries.run.all(threadId, latest.run_id);
-  if (!rows.some((r) => WORKING.has(r.status))) return [];
-  return rows.slice(0, MAX_SUBAGENTS).map((r) => ({ title: plain(json(r.payload_json)?.title || "").slice(0, 60), status: String(r.status || "").slice(0, 16) }));
+  // startedAt / endedAt: the progress strip's elapsed times (and its 20 s rule).
+  const at = (v) => (typeof v === "string" && v.length <= 40 ? v : null);
+  const shown = rows.slice(0, MAX_SUBAGENTS);
+  if (rows.some((r) => WORKING.has(r.status))) {
+    entry.subagents = shown.map((r) => ({ title: plain(json(r.payload_json)?.title || "").slice(0, 60), status: String(r.status || "").slice(0, 16), startedAt: at(r.started_at), endedAt: at(r.completed_at) }));
+  } else {
+    // Keep finished runs out of the sidebar. A strip already showing a run
+    // needs its final outcome, even if the last agent was the one to fail.
+    const failed = shown.flatMap((r, i) => ["failed", "interrupted", "cancelled", "canceled", "error"].includes(r.status) ? [i] : []);
+    if (failed.length) entry.subagentFailure = { first: at(shown[0].started_at), failed };
+  }
+}
+
+/**
+ * The root thread of each thread id (T3's lineage: a delegated child or a
+ * subagent's thread names the thread it belongs under), for the progress strip.
+ * A thread T3 does not know, or one that is its own root, maps to itself.
+ */
+function roots(ids) {
+  const list = (Array.isArray(ids) ? ids : []).filter((id) => typeof id === "string" && id.length <= 300).slice(0, 64);
+  const out = {};
+  if (!list.length) return out;
+  const conn = db();
+  try {
+    const q = conn.prepare("SELECT json_extract(payload_json, '$.lineage.rootThreadId') AS root FROM orchestration_v2_projection_threads WHERE thread_id = ?");
+    for (const id of list) {
+      const root = q.get(id)?.root;
+      out[id] = typeof root === "string" && root ? root : id;
+    }
+    return out;
+  } finally {
+    conn.close();
+  }
 }
 
 function bots(ids) {
@@ -604,44 +659,54 @@ function bots(ids) {
     // not an arbitrary set.
     const manual = ids.slice(0, MAX_BOTS);
     const rank = new Map(manual.map((id, i) => [id, i]));
-    const rows = conn.prepare("SELECT thread_id, project_id, title, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND (title LIKE ? OR thread_id IN (" + manual.map(() => "?").join(",") + "))").all("%" + MARKER + "%", ...manual);
     const envId = environmentId();
     const newer = isNewerT3(migrationOf(conn));
+    // One read snapshot for messages and run state, released before reading
+    // repositories and provider logs. A full list needs no title scan.
+    conn.exec("BEGIN");
+    const select = "SELECT thread_id, project_id, title, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND ";
+    const wanted = manual.length ? conn.prepare(select + "thread_id IN (" + manual.map(() => "?").join(",") + ")").all(...manual) : [];
+    wanted.sort((a, b) => rank.get(a.thread_id) - rank.get(b.thread_id));
+    if (wanted.length < MAX_BOTS) {
+      for (const row of conn.prepare(select + "title LIKE ?").iterate("%" + MARKER + "%")) {
+        // A marker mid-title does not count toward the cap.
+        if (rank.has(row.thread_id)) continue;
+        const words = String(row.title || "").trim().split(/\s+/);
+        if (words[0] !== MARKER && words.at(-1) !== MARKER) continue;
+        wanted.push(row);
+        if (wanted.length === MAX_BOTS) break;
+      }
+    }
     // Each project's sidebar folder keys, worked out once a publish (null: not known; a
     // database without the projects' folders gives none, and the bots their messages still).
     let rootOf = null;
     try { rootOf = conn.prepare("SELECT workspace_root AS root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL"); } catch {}
-    const folders = new Map(); // project id -> its folder keys
-    const isBot = (title) => { const w = String(title || "").split(/\s+/).filter(Boolean); return w.length > 0 && (w[0] === MARKER || w[w.length - 1] === MARKER); };
+    const roots = new Map();
     // Read one at a time, newest first, until one has text (most often the first).
     const messages = conn.prepare("SELECT role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? AND role IN ('assistant', 'user') ORDER BY created_at DESC LIMIT 6");
     const subagentRuns = subagentQueries(conn);
-    rows.sort((a, b) => (rank.get(a.thread_id) ?? Infinity) - (rank.get(b.thread_id) ?? Infinity));
-    // Filtered before the cap: LIKE also matches a marker mid-title, and such a thread
-    // took one of the MAX_BOTS places only to be dropped.
-    const wanted = rows.filter((row) => isBot(row.title) || rank.has(row.thread_id));
     const out = {};
-    for (const row of wanted.slice(0, MAX_BOTS)) {
+    for (const row of wanted) {
       const payload = json(row.payload_json) || {};
       const selection = payload.modelSelection || {};
       const entry = { text: "", role: "assistant", at: null, model: modelLabel(String(selection.model || "")), computer: cfg.computer };
       // Settled by hand, or by T3 itself, unless made active again (T3's rule, as threadStatuses).
       if (payload.settledOverride === "settled" || (payload.settledAt && payload.settledOverride !== "active")) entry.settled = true;
       // Its project's sidebar folder keys: which profile it is in, for Settings' list of bots.
-      if (rootOf && row.project_id) {
-        if (!folders.has(row.project_id)) {
-          const root = rootOf.get(row.project_id)?.root;
-          folders.set(row.project_id, typeof root === "string" && root ? folderKeys(root, envId, newer) : []);
-        }
-        if (folders.get(row.project_id).length) entry.folders = folders.get(row.project_id);
-      }
+      if (rootOf && row.project_id && !roots.has(row.project_id)) roots.set(row.project_id, rootOf.get(row.project_id)?.root);
       for (const m of messages.iterate(row.thread_id)) {
         const text = plain(String(json(m.payload_json)?.text || ""));
         if (text) { Object.assign(entry, { text, role: m.role, at: m.created_at }); break; }
       }
-      const subs = subagents(subagentRuns, row.thread_id);
-      if (subs.length) entry.subagents = subs;
+      readSubagents(subagentRuns, row.thread_id, entry);
       out[row.thread_id] = entry;
+    }
+    conn.exec("COMMIT");
+    const folders = new Map();
+    for (const [project, root] of roots) if (typeof root === "string" && root) folders.set(project, folderKeys(root, envId, newer));
+    for (const row of wanted) {
+      const keys = folders.get(row.project_id);
+      if (keys?.length) out[row.thread_id].folders = keys;
     }
     try { for (const [id, spend] of Object.entries(spendFor(conn, Object.keys(out)))) out[id].spend = spend; } catch {}
     return out;
@@ -665,13 +730,17 @@ function homeDatabase(activityDays) {
   const conn = db();
   const days = new Map();
   try {
-    // Only each project's place in the list: the page counts activity per project,
-    // never by its name or folder.
+    // Each project's place in the list and its name (the Projects card), never its
+    // folder (a path with the user's name in it).
     const projects = [];
     const index = new Map();
-    for (const r of conn.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL").all()) {
+    // A database without project titles (an older T3) still gives the projects' places.
+    let rowsOf;
+    try { rowsOf = conn.prepare("SELECT project_id, title FROM projection_projects WHERE deleted_at IS NULL").all(); }
+    catch { rowsOf = conn.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL").all(); }
+    for (const r of rowsOf) {
       index.set(r.project_id, projects.length);
-      projects.push({});
+      projects.push({ title: String(r.title || "").replace(/\s+/g, " ").trim().slice(0, 60) });
     }
     const since = new Date(Date.now() - (activityDays + 1) * 86400000).toISOString().slice(0, 19);
     const cells = new Map(); // "day|project" -> [threads, runs]
@@ -836,19 +905,27 @@ async function readT3() {
     let providers = null;
     let sources = null;
     const answer = () => ({ summary: summary || {}, summaryOk, providers: providers || [], sources: sources || [] });
-    const finish = () => {
-      if (summary === null || sources === null) return;
-      clearTimeout(timer);
-      try { ws.close(); } catch {}
-      resolve(answer());
-    };
     // What came in time, once the summary has: T3 may send no usage-limit sources at all
     // (none set up), or only when they change (as the Python publisher, it publishes without).
-    const timer = setTimeout(() => {
+    const complete = () => {
       try { ws.close(); } catch {}
       if (summary === null) reject(new Error("T3 API timed out"));
       else resolve(answer());
-    }, 45000);
+    };
+    let timer = setTimeout(complete, 45000);
+    let waitingForSnapshot = false;
+    const finish = () => {
+      if (summary === null || sources === null) return;
+      // Native limits arrive on the config snapshot, sometimes one chunk
+      // after the sources. Give it a moment without waiting the full timeout.
+      if (providers === null && waitingForSnapshot) return;
+      clearTimeout(timer);
+      if (providers !== null) complete();
+      else {
+        waitingForSnapshot = true;
+        timer = setTimeout(complete, 1000);
+      }
+    };
     // Turned away (the session expired early, or the user revoked it): the next publish
     // starts with a new one. Any other failure keeps it, for the next publish to reuse.
     ws.onerror = () => {
@@ -868,7 +945,8 @@ async function readT3() {
       try {
         if (frame._tag === "Ping") ws.send('{"_tag":"Pong"}');
         else if (frame._tag === "Exit" && String(frame.requestId) === "summary") {
-          summaryOk = frame.exit?._tag === "Success";
+          // A partial response must not replace the last good usage cache.
+          summaryOk = frame.exit?._tag === "Success" && Array.isArray(frame.exit.value?.buckets);
           summary = summaryOk ? frame.exit.value : {};
         }
         else if (frame._tag === "Chunk" && String(frame.requestId) === "config") {
@@ -899,7 +977,7 @@ const SEARCH_MAX = 40;
 const SETTLED_SQL = `t.deleted_at IS NULL AND t.archived_at IS NULL
   AND (json_extract(t.payload_json, '$.settledOverride') = 'settled' OR (json_extract(t.payload_json, '$.settledAt') IS NOT NULL AND coalesce(json_extract(t.payload_json, '$.settledOverride'), '') != 'active'))
   AND (json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL OR (json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork' AND coalesce(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0))`;
-const likeOf = (text) => "%" + text.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+const likeOf = (text) => text.replace(/[\\%_]/g, (c) => "\\" + c);
 // One read-only connection while typing. data_version can only be compared on
 // the same connection. No transaction stays open between keys. Discard the
 // snapshot after any commit, a database replacement or ten seconds of inactivity.
@@ -918,57 +996,108 @@ function searchSource() {
   search.timer = setTimeout(endSearch, 10_000);
   search.timer.unref();
   const { conn } = search;
+  // One read snapshot for the shelf and all of this key's message lookups.
+  // Reopening it for each thread also took a file lock per thread.
+  conn.exec("BEGIN");
   const version = conn.prepare("PRAGMA data_version").get().data_version;
   if (search.version !== version) {
     search.rows = conn.prepare(`SELECT t.thread_id AS id, t.title, coalesce(json_extract(t.payload_json, '$.settledAt'), t.updated_at) AS at, p.title AS project
       FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p ON p.project_id = t.project_id
       WHERE ${SETTLED_SQL} ORDER BY at DESC`).all();
-    search.messages = conn.prepare(`SELECT json_extract(payload_json, '$.text') AS message_text FROM orchestration_v2_projection_messages
-      WHERE thread_id = ? AND role IN ('user', 'assistant') AND payload_json LIKE ? ESCAPE '\\'
-        AND CASE WHEN json_valid(payload_json) THEN message_text LIKE ? ESCAPE '\\' ELSE 0 END
+    // With a thread index, a lookup can stop as soon as it finds a snippet.
+    // Without it, one lookup per title miss scanned the entire message table
+    // hundreds of times. Use a single pass over the requested threads there.
+    const indexed = conn.prepare(`SELECT 1 FROM pragma_index_list('orchestration_v2_projection_messages') i
+      JOIN pragma_index_info(i.name) c WHERE c.seqno = 0 AND c.name = 'thread_id' AND i.partial = 0 LIMIT 1`).get();
+    // Build the substring pattern here. A bare LIKE parameter makes SQLite
+    // replan on every bind to look for a prefix index, which %...% never uses.
+    const messages = (where) => conn.prepare(`SELECT thread_id, json_extract(payload_json, '$.text') AS message_text FROM orchestration_v2_projection_messages
+      WHERE ${where} AND role IN ('user', 'assistant') AND payload_json LIKE '%' || ? || '%' ESCAPE '\\'
+        AND CASE WHEN json_valid(payload_json) THEN message_text LIKE '%' || ? || '%' ESCAPE '\\' ELSE 0 END
       ORDER BY created_at DESC`);
+    search.messages = messages("thread_id = ?");
+    search.batch = indexed ? null : messages("thread_id IN (SELECT value FROM json_each(?))");
+    search.previous = null;
     search.version = version;
   }
   return search;
+}
+function searchSnippet(text, q) {
+  const line = plain(text, false);
+  const at = line.toLowerCase().indexOf(q);
+  if (at < 0) return null; // a JSON key, metadata or text stripped out of the preview
+  const from = Math.max(0, at - 30);
+  return (from ? "…" : "") + line.slice(from, at + q.length + 60).trim();
 }
 function searchSettled(query) {
   const q = typeof query === "string" ? query.replace(/\s+/g, " ").trim().toLowerCase().slice(0, 200) : "";
   if (!q) return { query: q, results: [], more: false };
   const words = q.split(" ").slice(0, 8);
-  const pattern = likeOf(q);
+  // Use a literal word as the SQL prefilter. Whitespace and Markdown can
+  // separate words in the source, and JSON escapes quotes and backslashes.
+  // searchSnippet still checks the full phrase in the displayed text.
+  const word = words.reduce((a, b) => a.length >= b.length ? a : b);
+  const pattern = likeOf(word);
+  const rawPattern = likeOf(JSON.stringify(word).slice(1, -1));
   try {
     const envId = environmentId();
-    const { rows, messages } = searchSource();
+    const source = searchSource();
+    // Every longer query can only lose matches. Reuse the candidate rows
+    // only after a complete search (the 41st match leaves unseen rows).
+    const { previous, messages, batch } = source;
+    const rows = previous && q.startsWith(previous.q) ? previous.rows : source.rows;
+    const inTitle = (row) => {
+      row.name ??= `${row.title || ""} ${row.project || ""}`.toLowerCase();
+      return words.every((word) => row.name.includes(word));
+    };
+    const needsMessages = (row) => !row.miss || !q.startsWith(row.miss);
+    let snippets = null;
+    if (batch && rows.length > 1) {
+      const ids = [];
+      let titles = 0;
+      for (const row of rows) {
+        if (inTitle(row)) {
+          if (++titles > SEARCH_MAX) break;
+        } else if (needsMessages(row)) ids.push(row.id);
+      }
+      if (ids.length > 1) {
+        snippets = new Map();
+        for (const m of batch.iterate(JSON.stringify(ids), rawPattern, pattern)) {
+          if (snippets.has(m.thread_id)) continue;
+          const snippet = searchSnippet(m.message_text, q);
+          if (snippet) snippets.set(m.thread_id, snippet);
+          if (snippets.size === ids.length) break;
+        }
+      }
+    }
     const all = [];
     for (const row of rows) {
-      const name = `${row.title || ""} ${row.project || ""}`.toLowerCase();
-      if (words.every((word) => name.includes(word))) all.push(row);
-      // Only remember a miss, never message bodies. A longer phrase cannot
-      // occur in a thread that did not contain its shorter prefix.
-      else if (!row.miss || !q.startsWith(row.miss)) {
-        let matched = false;
-        for (const message of messages.iterate(row.id, pattern, pattern)) {
-          const text = plain(message.message_text);
-          const at = text.toLowerCase().indexOf(q);
-          if (at < 0) continue; // a JSON key or other metadata, not the message
-          const from = Math.max(0, at - 30);
-          all.push({ ...row, snippet: (from ? "…" : "") + text.slice(from, at + q.length + 60).trim() });
-          matched = true;
-          break;
+      if (inTitle(row)) all.push({ row });
+      else if (needsMessages(row)) {
+        let snippet = snippets?.get(row.id);
+        if (!snippets) {
+          for (const message of messages.iterate(row.id, rawPattern, pattern)) {
+            snippet = searchSnippet(message.message_text, q);
+            if (snippet) break;
+          }
         }
-        if (!matched) row.miss = q;
+        if (snippet) all.push({ row, snippet });
+        else row.miss = q;
       }
       if (all.length > SEARCH_MAX) break;
     }
+    source.conn.exec("COMMIT");
+    // Keep only thread references and misses, never message text or snippets.
+    source.previous = all.length <= SEARCH_MAX ? { q, rows: all.map((m) => m.row) } : null;
     return {
       query: q,
       more: all.length > SEARCH_MAX,
-      results: all.slice(0, SEARCH_MAX).map((r) => ({
+      results: all.slice(0, SEARCH_MAX).map(({ row: r, snippet }) => ({
         key: envId ? `${envId}:${r.id}` : r.id,
         title: String(r.title || "Untitled").replace(/\s+/g, " ").trim().slice(0, 120),
         project: String(r.project || "").replace(/\s+/g, " ").trim().slice(0, 60),
         at: typeof r.at === "string" ? r.at : null,
-        ...(r.snippet ? { snippet: r.snippet.slice(0, 140) } : {}),
+        ...(snippet ? { snippet: snippet.slice(0, 140) } : {}),
       })),
     };
   } catch (error) {
@@ -1196,12 +1325,12 @@ function bucketTokens(totals) {
   const t = totals || {};
   return ["uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens"].reduce((n, k) => n + (Number(t[k]) || 0), 0);
 }
-function spend(summary) {
+function spend(buckets) {
   const first = new Date(Date.now() - SPEND_DAYS * 86400000).toLocaleDateString("en-CA");
   const byDay = {};
-  for (const b of summary.buckets || []) {
-    if (!b.day || !b.provider || b.day < first) continue;
-    const cell = ((byDay[b.day] ||= {})[b.provider] ||= [0, 0]);
+  for (const b of buckets) {
+    if (b.day < first) continue;
+    const cell = ((byDay[b.day] ||= Object.create(null))[b.provider] ||= [0, 0]);
     cell[0] += Number(b.costUsd) || 0;
     cell[1] += bucketTokens(b.totals);
   }
@@ -1209,12 +1338,12 @@ function spend(summary) {
   for (const day of Object.keys(byDay).sort()) out[day] = Object.fromEntries(Object.entries(byDay[day]).map(([p, [c, t]]) => [p, [Math.round(c * 1e4) / 1e4, t]]));
   return out;
 }
-function usageActivity(summary) {
+function usageActivity(buckets) {
   const days = {};
-  for (const b of summary.buckets || []) {
-    if (!b.day || !b.provider) continue;
-    const p = ((days[b.day] ||= {})[String(b.provider).slice(0, 24)] ||= 0);
-    days[b.day][String(b.provider).slice(0, 24)] = p + bucketTokens(b.totals);
+  for (const b of buckets) {
+    const providers = (days[b.day] ||= Object.create(null));
+    const key = b.provider.slice(0, 24);
+    providers[key] = (providers[key] || 0) + bucketTokens(b.totals);
   }
   const out = {};
   for (const day of Object.keys(days).sort()) {
@@ -1229,9 +1358,21 @@ function updateHistory(pool, claude, at) {
   try { history = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
   const cutoff = new Date(Date.now() - HISTORY_DAYS * 86400000).toISOString();
   const entry = { t: at, ...(pool || {}) };
+  const sampleTime = Date.parse(at);
   for (const c of claude) {
     const weekly = c.windows.find(isWeekly);
     if (weekly) (entry.claudeWeekUsed ||= {})[c.key] = weekly.usedPercent;
+    // The five-hour window too, for the Claude 5-hour card's line (homeData.js sessionModel).
+    const five = c.windows.find(isFiveHour);
+    if (five) {
+      // Each reading with the reset of the window it is from: T3 may still report the window
+      // that just ended (its reset passed) for a few minutes into the next one, and a reading
+      // placed by its time alone drew the old window's 100% into the new one.
+      const reset = Date.parse(five.resetsAt || "");
+      const over = Number.isFinite(reset) && reset <= sampleTime;
+      (entry.claudeFiveUsed ||= {})[c.key] = over ? 0 : five.usedPercent;
+      if (Number.isFinite(reset)) (entry.claudeFiveReset ||= {})[c.key] = Math.round(reset / 1000);
+    }
   }
   // At most one sample per HISTORY_STEP_MS is stored, and the file is written only when
   // that changes: it kept every run's sample (every 2 minutes) and was rewritten whole on
@@ -1241,10 +1382,10 @@ function updateHistory(pool, claude, at) {
   for (const h of Array.isArray(history) ? history : []) {
     if (!h || typeof h !== "object" || (h.t || "") < cutoff) continue;
     const t = Date.parse(h.t);
-    if (!Number.isFinite(t)) continue; // a sample with no time would hold back every later one
+    if (!Number.isFinite(t) || t > sampleTime) continue; // a future sample would hold back every later one
     if (last === null || t - last >= HISTORY_STEP_MS) { kept.push(h); last = t; }
   }
-  if (last === null || Date.parse(at) - last >= HISTORY_STEP_MS) kept.push(entry);
+  if (last === null || sampleTime - last >= HISTORY_STEP_MS) kept.push(entry);
   if (JSON.stringify(kept) !== JSON.stringify(history)) writeAtomic(file, JSON.stringify(kept));
   // This run's sample is the newest point, stored or not.
   return kept[kept.length - 1] === entry ? kept : [...kept, entry];
@@ -1257,6 +1398,24 @@ function claudeSeries(history) {
     let cap = 0, left = 0;
     for (const v of Object.values(h.claudeWeekUsed)) { cap += 100; left += 100 * (1 - v / 100); }
     points.push([Math.floor(Date.parse(h.t) / 1000), Math.round(left), cap]);
+  }
+  return points;
+}
+/**
+ * Claude's five-hour window as [unix seconds, left, cap, reset (unix seconds)]: each account
+ * 100%, like the week; the reset says which window the reading is from (the earliest of the
+ * accounts'). Readings recorded before resets were kept (none) are left out: their window is not known.
+ */
+function claudeSessionSeries(history) {
+  const points = [];
+  for (const h of history) {
+    if (!h.claudeFiveUsed || !Object.keys(h.claudeFiveUsed).length || !h.claudeFiveReset) continue;
+    const time = Math.floor(Date.parse(h.t) / 1000);
+    const resets = Object.values(h.claudeFiveReset).filter((v) => Number.isFinite(v) && v > time);
+    if (!resets.length) continue;
+    let cap = 0, left = 0;
+    for (const v of Object.values(h.claudeFiveUsed)) { cap += 100; left += 100 * (1 - v / 100); }
+    points.push([time, Math.round(left), cap, Math.min(...resets)]);
   }
   return points;
 }
@@ -1320,8 +1479,9 @@ function usageKept(summary, ok, blocked = new Set()) {
   const oldest = new Date(Date.now() - ACTIVITY_DAYS * 86400000).toLocaleDateString("en-CA");
   const activity = {};
   for (const day of Object.keys(before.activity).sort()) if (day >= oldest && day < asked) activity[day] = before.activity[day];
-  Object.assign(activity, usageActivity(summary));
-  const next = { activity, spend: spend(summary) };
+  const buckets = summary.buckets.filter((b) => typeof b?.day === "string" && DAY_KEY.test(b.day) && typeof b.provider === "string" && b.provider && b.provider !== "__proto__");
+  Object.assign(activity, usageActivity(buckets));
+  const next = { activity, spend: spend(buckets) };
   if (blocked.size) keepProviders(next, before, blocked, oldest);
   try { writeAtomic(file, JSON.stringify(next)); } catch (e) { log("usage copy not kept:", e && e.message); }
   return next;
@@ -1899,9 +2059,9 @@ async function publishHome() {
   // provider T3 may not read yet keeps the ones listed before.
   if (t3.summaryOk) {
     const homes = { claude: [], codex: [] };
-    for (const src of t3.summary.sources || []) {
+    for (const src of Array.isArray(t3.summary.sources) ? t3.summary.sources : []) {
       const f = src && src.fingerprint;
-      if (f && homes[f.provider] && typeof f.resolvedHomePath === "string" && !homes[f.provider].includes(f.resolvedHomePath)) homes[f.provider].push(f.resolvedHomePath);
+      if (f && Object.hasOwn(homes, f.provider) && typeof f.resolvedHomePath === "string" && !homes[f.provider].includes(f.resolvedHomePath)) homes[f.provider].push(f.resolvedHomePath);
     }
     if (blocked.size) {
       let before = {};
@@ -1913,9 +2073,7 @@ async function publishHome() {
     }
     try { writeAtomic(HOMES_FILE, JSON.stringify(homes)); } catch {}
   }
-  // Only what the page shows. Project folders (paths with the user's name), titles,
-  // automations and the raw limit history went into the feed and its browser-storage
-  // copy unused; the activity cells only need each project's place in the list.
+  // Activity cells index display titles. Keep workspace paths and account keys private.
   const data = {
     version: 1,
     generatedAt: nowIso(),
@@ -1926,6 +2084,7 @@ async function publishHome() {
     limits: { ...lim, claude: lim.claude.map(({ key, ...account }) => account), pool },
     codexSeries: codexSeries(history),
     claudeSeries: claudeSeries(history),
+    claudeSessionSeries: claudeSessionSeries(history),
     aiActivity: usage.activity,
   };
   // The providers whose usage waits on your answer in T3, for the page to say where to give it.
@@ -1940,6 +2099,7 @@ const OPS = {
   home: () => publishHome(),
   projectColor: (args) => setProjectColor(args?.threadId, args?.color),
   searchSettled: (args) => searchSettled(args?.query),
+  roots: (args) => roots(args?.ids),
   // t3+ turned off or replaced: the T3 session revoked, the spend cache written as it is.
   dispose: () => {
     endSearch();

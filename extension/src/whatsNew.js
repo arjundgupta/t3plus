@@ -9,6 +9,17 @@ import { STORAGE_KEYS, T3PLUS } from "./config.js";
 
 export const WHATS_NEW = Object.freeze([
   {
+    version: "0.27.0",
+    notes: [
+      ["Home widgets", "choose each card in Settings and drag to reorder. New cards show Claude’s five-hour usage, limit forecasts, chats needing attention, your activity streak and your top projects."],
+      ["Job queue", "turn it on in Settings → t3+ to schedule prompts and commands, limit how many run and choose which require a plugged-in Mac."],
+      ["Progress", "follow long-running subagents, attached command jobs and tasks reported with t3p above the message box."],
+      ["Bot names", "cards with a project above the thread now use the thread title."],
+      ["Settled search", "find text beyond the message preview, including quoted phrases."],
+      ["Faster navigation", "switch profiles, move through Status and filter bots with fewer delays. Quick switches keep your latest selection."],
+    ],
+  },
+  {
     version: "0.26.0",
     notes: [
       ["Quicker responses", "text and code appear as they stream. Typing, scrolling and filtering results leave the rest of the page alone."],

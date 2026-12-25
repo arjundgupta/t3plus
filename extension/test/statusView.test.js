@@ -83,6 +83,92 @@ test("the model: every thread by what it needs, T3's own rows over the feed, the
   assert.deepEqual(buildStatusModel({ scan, folderTitles }).map((g) => g.id), ["working", "done"]);
 });
 
+test("Home needs the full count and the same order as Status after sidebar overrides and filtering", () => {
+  const feed = parseThreadsFeedText(JSON.stringify(FEED));
+  const folderTitles = new Map([["github.com/acme/api", "API"], ["env1:/src/web", "Web"]]);
+  const dom = createDom("/", `<ul>
+    ${threadRowHtml({ key: "env1:a2", title: "New approval", parent: "folder:github.com/acme/api", status: "Approval" })}
+    ${threadRowHtml({ key: "env1:w2", title: "Settled", parent: "shelf:settled" })}
+    ${threadRowHtml({ key: "env1:x", title: "Question", parent: "folder:github.com/acme/api", status: "Input" })}
+  </ul>`);
+  const scan = scanSidebar(dom.window.document.body);
+  for (const include of [() => true, (key) => key === "github.com/acme/api", () => false]) {
+    const input = { scan, feed, folderTitles, include };
+    const full = buildStatusModel(input);
+    const needs = buildStatusModel({ ...input, needsOnly: true });
+    assert.deepEqual(needs, full.filter((g) => g.id === "needs"));
+  }
+  const [group] = buildStatusModel({ scan, feed, folderTitles, needsOnly: true });
+  assert.deepEqual(group.rows.map((r) => r.key), ["env1:a1", "env1:a2", "env1:x", "env1:w3"]);
+});
+
+test("Status moves only changed rows, including departures at the start and a row demoted in place", (t) => {
+  const { window: win } = createDom("/", "");
+  const doc = win.document;
+  const view = createStatusView(doc, {});
+  doc.body.append(view.element);
+  const rows = Array.from({ length: 64 }, (_, i) => ({ key: String(i), title: "Task " + i, project: "API", status: "working", current: i === 10, at: NOW }));
+  const show = (work, done) => view.update({ groups: [
+    { id: "working", label: "Working", rows: work },
+    { id: "done", label: "Done", rows: done },
+  ], now: NOW });
+  show(rows, []);
+  const observer = new win.MutationObserver(() => {});
+  t.after(() => { observer.disconnect(); view.destroy(); });
+  observer.observe(view.element, { subtree: true, childList: true, attributes: true });
+  const insertions = () => observer.takeRecords().flatMap((m) => [...m.addedNodes]).filter((el) => el.tagName === "LI").map((li) => li.firstChild.dataset.thread);
+  const focused = doc.querySelector('[data-thread="10"]');
+  focused.focus();
+  const working = rows.slice(2);
+  const done = [{ ...rows[0], status: "done" }];
+  show(working, done);
+  assert.deepEqual(insertions(), ["0"]);
+  assert.equal(doc.activeElement, focused);
+  const demoted = [...working.slice(1), working[0]];
+  show(demoted, done);
+  assert.deepEqual(insertions(), ["2"]);
+  assert.deepEqual([...doc.querySelectorAll(".t3plus-status-row")].map((b) => b.dataset.thread), [...demoted, ...done].map((r) => r.key));
+  show(demoted, done);
+  assert.deepEqual(observer.takeRecords(), [], "the same view produces no DOM writes");
+});
+
+test("Status keeps one tab stop through keyboard movement, folding, reordering and an empty view", (t) => {
+  const { window: win } = createDom("/", "");
+  const doc = win.document;
+  const view = createStatusView(doc, {});
+  t.after(() => view.destroy());
+  doc.body.append(view.element);
+  const model = { groups: buildStatusModel({ feed: parseThreadsFeedText(JSON.stringify(FEED)) }), now: NOW };
+  const tab = () => [...view.element.querySelectorAll("button")].filter((b) => b.tabIndex === 0);
+  const press = (key) => doc.activeElement.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  view.update(model);
+  assert.equal(tab().length, 1);
+  tab()[0].focus();
+  assert.equal(press("End"), false);
+  assert.equal(doc.activeElement.dataset.thread, "env1:a3");
+  view.update({ ...model, collapsed: { idle: true, needs: true } });
+  assert.deepEqual(tab(), [view.element.querySelector(".t3plus-status-head")]);
+  tab()[0].focus();
+  press("ArrowDown");
+  assert.equal(doc.activeElement.closest("section").dataset.group, "working");
+  press("End");
+  assert.equal(doc.activeElement.closest("section").dataset.group, "idle");
+  assert.equal(doc.activeElement.className, "t3plus-status-head");
+  press("ArrowUp");
+  assert.equal(doc.activeElement.dataset.thread, "env1:w1");
+  view.update({ ...model, groups: [...model.groups].reverse() });
+  assert.deepEqual(tab(), [doc.activeElement]);
+  press("ArrowDown");
+  assert.equal(doc.activeElement.closest("section").dataset.group, "working");
+  press("Home");
+  assert.equal(doc.activeElement.closest("section").dataset.group, "idle");
+  assert.equal(press("Tab"), true);
+  view.update({ groups: [] });
+  assert.deepEqual(tab(), []);
+  view.update(model);
+  assert.deepEqual(tab(), [view.element.querySelector(".t3plus-status-head")]);
+});
+
 test("the view: rows kept by thread, only what changed rewritten; folded groups; keys and clicks", () => {
   const dom = createDom("/", "<div id=host></div>");
   const doc = dom.window.document;

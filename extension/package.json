@@ -1,12 +1,12 @@
 {
   "name": "t3plus",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "private": true,
   "license": "PolyForm-Noncommercial-1.0.0",
   "description": "t3+: a glow, glass composer, usage widgets, bots, profiles, a Status view and a screenshot mode for the T3 Code desktop app",
   "type": "module",
   "engines": {
-    "node": ">=22.2"
+    "node": "^22.13.0 || >=24"
   },
   "scripts": {
     "build": "node ../build-desktop.mjs .",
@@ -16,6 +16,6 @@
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
-    "jsdom": "^26.0.0"
+    "jsdom": "^27.4.0"
   }
 }

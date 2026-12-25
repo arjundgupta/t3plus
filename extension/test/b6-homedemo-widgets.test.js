@@ -50,5 +50,9 @@ test("a feed without generatedAt replaces 'Waiting for the home feed…' at once
   assert.ok(view.element.querySelector(".t3plus-w-big-num"), "the pool's numbers");
   assert.doesNotMatch(view.element.textContent, /Waiting/);
   assert.equal(view.update({ feed: parseHomeFeedText(text), kind: "claude", now: new Date(NOW + 2 * MIN) }), false, "a fresh parse of the same feed (the 2-minute poll) is the same cards");
+  const changed = JSON.parse(text);
+  changed.limits.claude[0].windows[0].usedPercent = 81;
+  assert.equal(view.update({ feed: parseHomeFeedText(JSON.stringify(changed)), kind: "claude", now: new Date(NOW + 2 * MIN) }), true, "a correction without a timestamp is still new data");
+  assert.match(view.element.querySelector(".t3plus-w-big-num").textContent, /19%/);
   view.destroy();
 });

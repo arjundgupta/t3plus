@@ -14,7 +14,7 @@ function cleanWindow(w) {
   if (!w || typeof w !== "object" || typeof w.usedPercent !== "number") return null;
   return {
     kind: text(w.kind, 24),
-    durationMins: typeof w.durationMins === "number" ? w.durationMins : null,
+    durationMins: Number.isFinite(w.durationMins) && w.durationMins > 0 ? w.durationMins : null,
     usedPercent: Math.max(0, Math.min(100, w.usedPercent)),
     resetsAt: iso(w.resetsAt),
   };
@@ -55,15 +55,23 @@ export function parseHomeFeedText(raw) {
     limits.codex && Array.isArray(limits.codex.accounts)
       ? { accounts: limits.codex.accounts.slice(0, 32).map((a) => ({ plan: text(a?.plan, 40), windows: windowsOf(a) })) }
       : null;
+  // Each five-hour reading's window, by the reading's time: [t, left, cap, reset] (unix seconds).
+  const sessionResets = new Map(
+    (Array.isArray(d.claudeSessionSeries) ? d.claudeSessionSeries : [])
+      .filter((p) => Array.isArray(p) && typeof p[0] === "number" && typeof p[3] === "number" && Number.isFinite(p[3]))
+      .map((p) => [p[0] * 1000, p[3] * 1000]),
+  );
   // Recorded pools: [unix seconds, left, cap, (five-hour left, five-hour cap)] in percent of a Plus week.
   const series = (list) =>
     (Array.isArray(list) ? list : [])
       .filter((p) => Array.isArray(p) && p.length >= 3 && p.slice(0, 3).every((v) => typeof v === "number" && Number.isFinite(v)) && p[2] > 0)
       .slice(-2000)
-      .map(([t, left, cap]) => ({ t: t * 1000, left: Math.max(0, left), cap }))
+      .map(([t, left, cap]) => ({ t: t * 1000, left: Math.min(cap, Math.max(0, left)), cap }))
       .sort((a, b) => a.t - b.t);
   return {
     generatedAt: iso(d.generatedAt),
+    // Project names by their place in the list (activity cells name projects by it).
+    projects: (Array.isArray(d.projects) ? d.projects : []).slice(0, 500).map((p) => text(p?.title, 60)),
     activity,
     spend,
     claude,
@@ -84,6 +92,9 @@ export function parseHomeFeedText(raw) {
     // The providers whose usage T3 may not read until you allow it (T3 0.1.14 asks first):
     // their spend and tokens stop at what was kept, and the Usage card says where to allow it.
     usageAccess: [...new Set((Array.isArray(d.usageAccess) ? d.usageAccess : []).filter((p) => typeof p === "string" && /^[a-z][\w-]{0,23}$/i.test(p)))].slice(0, 8),
+    // Claude's five-hour window, recorded the same way, each reading with the reset of
+    // its window (ms; null in feeds from before resets were kept).
+    claudeSessionSeries: series(d.claudeSessionSeries).map((p) => ({ ...p, reset: sessionResets.get(p.t) ?? null })),
   };
 }
 
@@ -204,6 +215,209 @@ export function poolModel(feed, kind, now = Date.now(), { back = 3 } = {}) {
   }
   recorded.push({ t: now, left });
   return { cap: Math.round(cap), left: Math.round(left), from, now, recorded, nextRefill: Number.isFinite(nextReset) ? { at: nextReset } : null };
+}
+
+// ---------- Claude's five-hour window ----------
+
+/** A five-hour (session) window, as T3 says (kind); a feed without kinds tells by its length. */
+export const isSession = (w) => (w.kind ? w.kind === "session" : (w.durationMins ?? 0) > 0 && (w.durationMins ?? 0) < 1440);
+/** Whether a Claude account reports its five-hour window (sessionModel is not null). */
+export const hasSession = (feed) => Boolean(feed) && feed.claude.some((a) => a.windows.some(isSession));
+
+/**
+ * Claude's five-hour window for its card, past usage only, in poolModel's shape: what is
+ * left now (each account 100%), the line recorded since the window opened, and when it
+ * resets ({ at }, or null). A window whose reset has passed is full again and has no
+ * reset until the next message opens a new one (`active` false).
+ */
+export function sessionModel(feed, now = Date.now()) {
+  if (!feed) return null;
+  const accounts = feed.claude.filter((a) => a.windows.some(isSession));
+  if (!accounts.length) return null;
+  let cap = 0;
+  let left = 0;
+  let nextReset = Infinity;
+  let length = 300 * 60000;
+  let active = false;
+  for (const a of accounts) {
+    const w = a.windows.find(isSession);
+    const at = Date.parse(w.resetsAt ?? "");
+    // No reset reported: the reported use still stands.
+    const open = !Number.isFinite(at) || at > now;
+    cap += 100;
+    left += 100 * (1 - (open ? w.usedPercent : 0) / 100);
+    if (open) active = true;
+    if (open && at < nextReset) {
+      nextReset = at;
+      length = (w.durationMins || 300) * 60000;
+    }
+  }
+  // The window opened `length` before its reset; never after now (the provider's clock a little ahead).
+  // With none running, the chart shows the five hours a window opened now would cover,
+  // empty: not the five hours before, which read as a window that had just been used.
+  const from = active ? Math.min(now - 60000, Number.isFinite(nextReset) ? nextReset - length : now - length) : now;
+  const recorded = [];
+  if (active) {
+    // A window opens at 0% used: its start is a known point even before any sample was
+    // recorded in it (samples only began when t3+ started recording this window).
+    const opened = Number.isFinite(nextReset);
+    if (opened) recorded.push({ t: from, left: cap });
+    for (const p of feed.claudeSessionSeries ?? []) {
+      if (p.t < from || p.t > now) continue;
+      // Only readings of this window: T3 can still report the one that just ended a few
+      // minutes into the next (its 100% drew a drop to empty at the new window's start).
+      // A reading with no window known is left out once the window is.
+      if (Number.isFinite(nextReset) && (p.reset === null || p.reset === undefined || Math.abs(p.reset - nextReset) > 5 * 60000)) continue;
+      recorded.push(p.cap > 0 && p.cap !== cap ? { ...p, left: (p.left * cap) / p.cap, cap } : p);
+    }
+    recorded.push({ t: now, left });
+  }
+  // `end`: the chart spans the whole window, up to its reset (the line stops at now).
+  const end = active && Number.isFinite(nextReset) ? Math.max(now, nextReset) : active ? now : now + length;
+  return { cap: Math.round(cap), left: Math.round(left), from, now, end, recorded, active, nextRefill: Number.isFinite(nextReset) ? { at: nextReset } : null };
+}
+
+// ---------- Limit Forecast ----------
+
+/**
+ * Where a limit is headed at the pace used since its window opened: `cap` and `left` in
+ * the pool's units, the window from `start` to `reset` (ms). One of
+ *   { state: "early" }               under ten minutes in, too soon to tell
+ *   { state: "unused" }              nothing used yet
+ *   { state: "runsOut", at }         the pace empties it before the reset, at `at`
+ *   { state: "lasts", leftAtReset }  it lasts, with about that much left (in % of cap)
+ * plus usedFrac (0..1 now) and projectedFrac (0..1 at the reset, capped at 1).
+ */
+export function forecast({ cap, left, start, reset, now }) {
+  const elapsed = now - start;
+  const rate = elapsed > 0 ? (cap - left) / elapsed : 0;
+  return projectRate(cap, left, Number.isFinite(start) ? reset : null, now, rate, elapsed < 10 * 60000);
+}
+
+function projectRate(cap, left, reset, now, rate, early) {
+  const used = Math.max(0, cap - left);
+  const usedFrac = cap > 0 ? Math.min(1, used / cap) : 0;
+  const base = { usedFrac, projectedFrac: usedFrac };
+  if (!(cap > 0) || !Number.isFinite(reset) || used <= 0) return { state: "unused", ...base };
+  if (left <= 0) return { state: "runsOut", at: now, ...base };
+  if (early) return { state: "early", ...base };
+  const projected = used + rate * Math.max(0, reset - now);
+  const projectedFrac = Math.min(1, projected / cap);
+  const at = now + left / rate;
+  if (at < reset) return { state: "runsOut", at, usedFrac, projectedFrac };
+  return { state: "lasts", leftAtReset: Math.max(0, Math.round(((cap - projected) / cap) * 100)), usedFrac, projectedFrac };
+}
+
+// With staggered resets, each account has its own elapsed time. Add its
+// weighted rate to the pool only up to the next reset, when capacity changes.
+function forecastPool(feed, key, label, now) {
+  const short = key === "session";
+  const matches = short ? isSession : isWeekly;
+  const accounts = poolSource(feed, key).filter((a) => a.windows.some(matches));
+  if (!accounts.length) return null;
+  const weights = key === "codex" && accounts.length > 1 ? poolWeights(accounts.map((a) => a.plan), CODEX_PLAN_WEIGHTS) : accounts.map(() => 1);
+  let cap = 0, used = 0, rate = 0, reset = Infinity;
+  let early = false, unknown = false, idle = short;
+  for (const [i, account] of accounts.entries()) {
+    cap += 100 * weights[i];
+    const w = account.windows.find(matches);
+    const at = Date.parse(w.resetsAt ?? "");
+    if (short && at <= now) continue;
+    idle = false;
+    if (at > now) reset = Math.min(reset, at);
+    const amount = w.usedPercent * weights[i];
+    used += amount;
+    if (!amount) continue;
+    if (!(at > now)) {
+      unknown = true;
+      continue;
+    }
+    const elapsed = now - at + (w.durationMins || (short ? 300 : 10080)) * 60000;
+    if (elapsed < 10 * 60000) early = true;
+    else rate += amount / elapsed;
+  }
+  const row = { key, label, reset: !unknown && Number.isFinite(reset) ? reset : null };
+  if (idle) return { ...row, state: "idle", usedFrac: 0, projectedFrac: 0 };
+  return { ...row, ...projectRate(cap, cap - used, row.reset, now, rate, early) };
+}
+
+/** The limits to forecast, as rows: { key, label, reset, ...forecast() }. */
+export function forecastRows(feed, now = Date.now()) {
+  if (!feed) return [];
+  return [
+    forecastPool(feed, "session", "Claude 5-Hour", now),
+    forecastPool(feed, "claude", "Claude Week", now),
+    forecastPool(feed, "codex", "Codex Week", now),
+  ].filter(Boolean);
+}
+
+// ---------- Streak ----------
+
+const WEEKDAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+/**
+ * From a daily map (tokenDaily or dailyActivity: day -> { runs }): the streak of active
+ * days up to today (or up to yesterday while today has none yet: still alive), the
+ * longest one in the data, today's amount against the average active day of the four
+ * weeks before, the busiest weekday over the last eight weeks, and the last 14 days.
+ */
+export function streakStats(daily, now) {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const keyAt = (back) => dayKey(new Date(today.getFullYear(), today.getMonth(), today.getDate() - back));
+  const amount = (back) => daily.get(keyAt(back))?.runs ?? 0;
+  const todayAmount = amount(0);
+  let current = 0;
+  for (let back = todayAmount > 0 ? 0 : 1; amount(back) > 0; back += 1) current += 1;
+  const days = [...daily.keys()].filter((k) => (daily.get(k)?.runs ?? 0) > 0).sort();
+  let longest = 0;
+  let run = 0;
+  let prev = null;
+  for (const key of days) {
+    const d = new Date(`${key}T12:00:00`);
+    run = prev && Math.round((d - prev) / 86400000) === 1 ? run + 1 : 1;
+    longest = Math.max(longest, run);
+    prev = d;
+  }
+  longest = Math.max(longest, current);
+  const before = [];
+  for (let back = 1; back <= 28; back += 1) if (amount(back) > 0) before.push(amount(back));
+  const average = before.length ? before.reduce((n, v) => n + v, 0) / before.length : 0;
+  const byWeekday = Array(7).fill(0);
+  for (let back = 0; back < 56; back += 1) byWeekday[new Date(today.getFullYear(), today.getMonth(), today.getDate() - back).getDay()] += amount(back);
+  const top = Math.max(...byWeekday);
+  return {
+    current,
+    longest,
+    alive: todayAmount > 0,
+    today: todayAmount,
+    ratio: average > 0 && todayAmount > 0 ? todayAmount / average : null,
+    /** The average active day of the four weeks before today (0: none), to compare any day with. */
+    average,
+    busiest: top > 0 ? WEEKDAYS[byWeekday.indexOf(top)] : null,
+    last14: Array.from({ length: 14 }, (_, i) => amount(13 - i) > 0),
+  };
+}
+
+// ---------- Projects ----------
+
+/**
+ * The most active projects of the last `days` days by turns: [{ title, runs, threads, perDay }]
+ * (perDay: turns per day, oldest first), at most `limit`, unnamed ones left out.
+ */
+export function projectStats(feed, now, { days = 7, limit = 4 } = {}) {
+  const keys = Array.from({ length: days }, (_, i) => dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1 - i))));
+  const byProject = new Map();
+  keys.forEach((key, i) => {
+    for (const [p, threads, runs] of feed.activity.get(key) ?? []) {
+      const title = feed.projects[p];
+      if (!title || !(runs > 0 || threads > 0)) continue;
+      const entry = byProject.get(p) ?? { title, runs: 0, threads: 0, perDay: Array(days).fill(0) };
+      entry.runs += runs;
+      entry.threads += threads;
+      entry.perDay[i] += runs;
+      byProject.set(p, entry);
+    }
+  });
+  return [...byProject.values()].sort((a, b) => b.runs - a.runs || a.title.localeCompare(b.title)).slice(0, limit);
 }
 
 /** Tokens per provider per day for the last `days` days (T3's usage chart), plus month totals. */

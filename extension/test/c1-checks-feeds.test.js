@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createBotFeed } from "../src/botFeed.js";
+import { createBotFeed, parseBotFeedText } from "../src/botFeed.js";
 import { STORAGE_KEYS } from "../src/config.js";
 import { createProfiles } from "../src/profiles.js";
 import { createScopesStore, emptyScopes, setScopeValues } from "../src/settingsScopes.js";
@@ -49,6 +49,76 @@ test("an unchanged bot feed read again (a push of another feed, the poll) redraw
   const row = dom.window.document.querySelector('[data-sidebar-row="env1:bot1"]');
   assert.match(row.getAttribute("aria-description"), /Opened a PR$/);
   app.stop();
+});
+
+test("a row entering or leaving a fade in stages leaves and rejoins the bot list", async (t) => {
+  const rows = ["alpha", "beta"].map((title) => threadRowHtml({ key: "env1:" + title, title, status: "Done", project: "Project" }));
+  const dom = createDom("/env1/alpha", `<div data-slot="sidebar-inner"><ul>${rows.join("")}</ul></div>`);
+  const storage = createFakeChromeStorage();
+  storage.area.data.set(STORAGE_KEYS.settings, { sidebar: { bots: true, botsDefault: true } });
+  const { app } = createApp(dom, storage);
+  t.after(() => app.stop());
+  await app.start();
+  await settle();
+  const item = dom.window.document.querySelector('[data-thread-item="env1:beta"]');
+  const bots = () => {
+    app.watcher.flush();
+    return app.state.bots.map((bot) => bot.key);
+  };
+  const both = ["env1:alpha", "env1:beta"];
+  assert.deepEqual(bots(), both);
+  const scans = app.perf.scans;
+  item.setAttribute("inert", "");
+  assert.deepEqual(bots(), both);
+  assert.equal(app.perf.scans, scans, "an ordinary profile switch needs no rescan");
+  item.removeAttribute("inert");
+  item.setAttribute("aria-hidden", "true");
+  assert.deepEqual(bots(), both);
+  item.setAttribute("inert", "");
+  assert.deepEqual(bots(), ["env1:alpha"]);
+  item.removeAttribute("inert");
+  assert.deepEqual(bots(), both);
+});
+
+test("one feed change and a concurrent status change update their own rows and retain the others", async (t) => {
+  const rows = ["alpha", "beta", "gamma"].map((title) => threadRowHtml({ key: "env1:" + title, title, status: "Done", project: "Project" }));
+  const dom = createDom("/env1/alpha", `<div data-slot="sidebar-inner"><ul>${rows.join("")}</ul></div>`);
+  const storage = createFakeChromeStorage();
+  storage.area.data.set(STORAGE_KEYS.settings, { sidebar: { bots: true, botsDefault: true } });
+  const { app } = createApp(dom, storage);
+  t.after(() => app.stop());
+  await app.start();
+  await settle();
+  const paint = (bots) => {
+    app.state.botFeed = parseBotFeedText(JSON.stringify({ version: 1, bots }));
+    app.watcher.flush();
+  };
+  const [a, b, c] = dom.window.document.querySelectorAll("[data-sidebar-row]");
+  paint({ alpha: { text: "First" }, beta: { text: "Second" }, gamma: { text: "Third" } });
+  const scans = app.perf.scans;
+  const stable = app.state.bots[2];
+  const untouched = new dom.window.MutationObserver(() => {});
+  untouched.observe(c, { subtree: true, attributes: true, childList: true, characterData: true });
+  b.setAttribute("aria-label", "beta, Working, Project");
+  paint({ alpha: { text: "Changed", role: "user" }, gamma: { text: "Third" } });
+  assert.match(a.getAttribute("aria-description"), /You: Changed/);
+  assert.doesNotMatch(b.getAttribute("aria-description"), /Second/);
+  assert.equal(b.getAttribute("data-t3plus-bot"), "working");
+  assert.equal(app.state.bots[2], stable);
+  assert.equal(untouched.takeRecords().length, 0);
+  untouched.disconnect();
+  const kept = app.state.bots;
+  paint({ alpha: { text: "Changed", role: "assistant" }, beta: {}, gamma: { text: "Third" } });
+  assert.equal(app.state.bots, kept);
+  assert.doesNotMatch(a.getAttribute("aria-description"), /You:/);
+  assert.match(b.getAttribute("aria-description"), /No messages yet/);
+  assert.equal(app.perf.scans, scans);
+  a.querySelector('[dir="auto"]').textContent = "Renamed";
+  a.querySelector(".sr-only").textContent = "Renamed";
+  a.setAttribute("aria-label", "Renamed, Done, Project");
+  paint({ alpha: { text: "Last" } });
+  assert.match(a.getAttribute("aria-description"), /Renamed.*Last/);
+  assert.doesNotMatch(c.getAttribute("aria-description"), /Third/);
 });
 
 test("the loader's nudge reads only the feeds it handed over (a read asks it for a fresh copy)", async () => {

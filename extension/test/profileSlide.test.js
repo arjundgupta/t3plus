@@ -427,6 +427,37 @@ test("the sidebar gets a frame before the expensive thread mount, and only the l
   assert.equal(t.route(), "/env/c1", "no late click after stopping");
 });
 
+test("a preceding profile's delayed route cannot cancel the next switch before its frame", async () => {
+  const t = setup({ rows: ROWS4, stored: FOUR });
+  const posted = [];
+  t.win.scheduler = { postTask: (fn) => posted.push(fn) };
+  await t.profiles.start();
+  const row = t.doc.querySelector('[data-sidebar-row="env:b1"]');
+  let clicked = false;
+  row.click = () => { clicked = true; }; // T3 has accepted the click but hasn't updated the URL yet.
+  t.dot("work").click();
+  await t.clock.frames();
+  posted.shift()();
+  assert.equal(clicked, true);
+  assert.equal(t.route(), "/env/a1");
+  t.dot("c").click();
+  t.go("/env/b1");
+  await t.clock.frames();
+  posted.shift()();
+  assert.equal(t.profiles.state.active, "c");
+  assert.equal(t.route(), "/env/c1");
+  t.profiles.sync();
+  t.dot("main").click();
+  // An unrelated navigation wins, even if the sidebar hasn't synced yet.
+  t.win.history.pushState({}, "", "/env/d1");
+  await t.clock.frames();
+  posted.shift()();
+  assert.equal(t.route(), "/env/d1");
+  t.profiles.sync();
+  assert.equal(t.profiles.state.active, "d");
+  t.profiles.stop();
+});
+
 test("a direct row click wins over a scheduled profile navigation, and missed frames recover", async () => {
   const t = setup({ rows: ROWS + thread("env:b2", "folder:p/b") });
   t.win.scheduler = { postTask: () => {} };

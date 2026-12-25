@@ -7,7 +7,7 @@ import { createCachedFeed } from "./runtimeFetch.js";
 // read-only on T3's database). Format v1, as read here (other fields are ignored):
 //   { version: 1, generatedAt, environmentId,
 //     bots: { "<threadId>": { text, role, at, model?, computer?,
-//                              subagents?: [{ title, status }], settled?, folders?: [key] } } }
+//                              subagents?: [{ title, status, startedAt?, endedAt? }], settled?, folders?: [key] } } }
 // subagents: the latest run's subagents while any of them is still working.
 // settled: T3 has it on its Settled shelf. folders: its project's possible sidebar folder
 // keys, the likeliest first (which profile it is in, when its row was never seen).
@@ -33,8 +33,17 @@ export function parseBotFeedText(text) {
     const subagents = (Array.isArray(entry.subagents) ? entry.subagents : [])
       .slice(0, 12)
       .filter((s) => s && typeof s === "object")
-      .map((s) => ({ title: short(s.title, 60), status: short(s.status, 16) }));
+      .map((s) => ({
+        title: short(s.title, 60),
+        status: short(s.status, 16),
+        ...(typeof s.startedAt === "string" ? { startedAt: short(s.startedAt, 40) } : {}),
+        ...(typeof s.endedAt === "string" ? { endedAt: short(s.endedAt, 40) } : {}),
+      }));
     const spendUsd = Number(entry.spend?.usd);
+    const outcome = entry.subagentFailure;
+    const subagentFailure = typeof outcome?.first === "string" && Array.isArray(outcome.failed)
+      ? { first: Date.parse(outcome.first.slice(0, 40)), failed: outcome.failed.slice(0, 12).filter(Number.isInteger) }
+      : null;
     const spendTokens = Number(entry.spend?.tokens);
     const spend = Number.isFinite(spendUsd) && Number.isFinite(spendTokens) && spendTokens > 0 ? { usd: Math.max(0, spendUsd), tokens: Math.max(0, Math.round(spendTokens)) } : null;
     const folders = (Array.isArray(entry.folders) ? entry.folders : []).slice(0, 6).filter((k) => typeof k === "string" && k && k.length <= 300);
@@ -49,6 +58,7 @@ export function parseBotFeedText(text) {
       model,
       computer,
       subagents,
+      ...(subagentFailure ? { subagentFailure } : {}),
       spend,
     });
   }

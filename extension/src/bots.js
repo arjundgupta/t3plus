@@ -14,7 +14,7 @@ import {
   T3PLUS,
 } from "./config.js";
 import { subscribeKey } from "./settings.js";
-import { BOT_STATUS, readRowStatus, rowStatus, rowStatusWord, STATUS_WORDS } from "./statusView.js";
+import { BOT_STATUS, forgetRowStatus, readRowStatus, rowStatus, rowStatusWord, STATUS_WORDS } from "./statusView.js";
 import { setSprite } from "./spriteClock.js";
 import { setAttr, setVar } from "./dom.js";
 
@@ -584,8 +584,10 @@ function sameDecoration(was, row, bot, view, preview, subagents, look) {
  */
 export function noteBotRowChanges(records) {
   for (const { target } of records) {
-    const row = (target.nodeType === 1 ? target : target.parentElement)?.closest(`[${T3PLUS.botAttr}]`);
-    if (row) decorated.delete(row);
+    const row = (target.nodeType === 1 ? target : target.parentElement)?.closest(T3_SELECTORS.sidebarRow);
+    if (!row) continue;
+    decorated.delete(row);
+    forgetRowStatus(row);
   }
 }
 
@@ -740,15 +742,15 @@ export function undecorateBotRow(row) {
   if (row.getAttribute("style") === "") row.removeAttribute("style");
   clearBotLayout(row);
   for (const el of row.querySelectorAll(`[${T3PLUS.botTitleAttr}]`)) el.removeAttribute(T3PLUS.botTitleAttr);
-  for (const el of row.querySelectorAll(`[${T3PLUS.ownedAttr}]`)) el.remove();
+  for (const el of row.querySelectorAll(`[${T3PLUS.ownedAttr}]:not([data-t3plus-queue])`)) el.remove();
 }
 
 // t3+'s parts of the sidebar that are no bot's, which stay when bots are off: the profile
 // dots and the copy of the list that slides in while switching (profiles.js), and the
-// Status view with its button's row (app.js). Taken out by every check with bots off and
+// Status view with its button's row, Settled search and job queue. Taken out with bots off and
 // put back by the same check, the view lost the keyboard focus and each removal set off
 // the next check, without end.
-const NOT_BOT_PARTS = ".t3plus-profiles, [data-t3plus-profile-next], .t3plus-status-view, .t3plus-status-toggle-row";
+const NOT_BOT_PARTS = ".t3plus-profiles, [data-t3plus-profile-next], .t3plus-status-view, .t3plus-status-toggle-row, .t3plus-settled-search, [data-t3plus-queue]";
 
 /** Removes all bot decoration under `root` (feature off, or stop). */
 export function clearBotDecoration(root) {

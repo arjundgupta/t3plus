@@ -117,17 +117,25 @@ test("the private-detail list and the workflows stay private", { skip: spawnSync
   for (const path of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) assert.equal(isPublicPath(path), false, path);
 });
 
-const GUIDE = new URL("../docs/publishing.md", import.meta.url);
-
-test("the publishing guide names only workflows that exist", { skip: !existsSync(GUIDE) && "docs/ is not in this checkout" }, () => {
-  const guide = readFileSync(GUIDE, "utf8");
-  const named = [...guide.matchAll(/\.github\/workflows\/[\w.-]+\.ya?ml/g)].map(([path]) => path);
-  assert.ok(named.length > 0);
-  for (const path of named) {
+const guide = new URL("../docs/publishing.md", import.meta.url);
+const ci = ".github/workflows/ci.yml";
+// The public snapshot intentionally excludes both the workflows and the private docs.
+const hasPrivateFiles = [guide, new URL("../AGENTS.md", import.meta.url), new URL("../../.github", import.meta.url)].some((file) => existsSync(file));
+test("CI installs the locked extension dependencies and runs the tests and desktop build", { skip: !hasPrivateFiles && "public snapshot" }, () => {
+  const paths = new Set([ci]);
+  if (existsSync(guide)) {
+    const doc = readFileSync(guide, "utf8");
+    const named = [...doc.matchAll(/\.github\/workflows\/[\w.-]+\.ya?ml/g)].map(([path]) => path);
+    assert.ok(named.length > 0);
+    for (const path of named) paths.add(path);
+    assert.doesNotMatch(doc, /Actions →|Run workflow/, "every other step runs locally");
+  }
+  for (const path of paths) {
     const workflow = new URL(`../../${path}`, import.meta.url);
     assert.ok(existsSync(workflow), `${path}, at the repository root: GitHub runs no other`);
     // The repository root is the desktop layout: the package and its lockfile are in extension/.
-    assert.match(readFileSync(workflow, "utf8"), /working-directory: extension\n[\s\S]*cache-dependency-path: extension\/package-lock\.json/, path);
+    const text = readFileSync(workflow, "utf8");
+    assert.match(text, /working-directory: extension\n[\s\S]*cache-dependency-path: extension\/package-lock\.json/, path);
+    if (path === ci) assert.match(text, /^ +- run: npm ci *$[\s\S]*^ +- run: npm run verify *$/m);
   }
-  assert.doesNotMatch(guide, /Actions →|Run workflow/, "every other step runs locally");
 });

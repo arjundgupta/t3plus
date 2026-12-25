@@ -18,8 +18,8 @@ import {
 } from "./bots.js";
 import { LOOK, applyComposerTheme, dropLook, measureBackdropAnchor, setLook, syncBackdropHosts, syncComposerSurfaces } from "./composer.js";
 import { botFolders, botMetaText, botPreviewText, botSettled, botSubagents, threadIdFromKey, threadSpend } from "./botFeed.js";
-import { BOT_COLORS, BOT_FEED_POLL_MS, BOT_LIMITS, DEFAULT_BOT_MARKER, DOM_CHECK_THROTTLE_MS, HOME_FEED_POLL_MS, SAMPLE_IMAGE_LIGHT_PATH, SAMPLE_IMAGE_PATH, STORAGE_KEYS, T3_ATTRS, T3_CLASSES, T3_SELECTORS, T3PLUS, USAGE_ROUTE } from "./config.js";
-import { createHomeView } from "./homeWidgets.js";
+import { BOT_COLORS, BOT_FEED_POLL_MS, BOT_LIMITS, DEFAULT_BOT_MARKER, DOM_CHECK_THROTTLE_MS, HOME_FEED_POLL_MS, PROGRESS_LIMITS, SAMPLE_IMAGE_LIGHT_PATH, SAMPLE_IMAGE_PATH, STORAGE_KEYS, T3_ATTRS, T3_CLASSES, T3_SELECTORS, T3PLUS, USAGE_ROUTE } from "./config.js";
+import { createHomeView, showsAnyCard } from "./homeWidgets.js";
 import { createUsageDither } from "./usageDither.js";
 import { createDemoMode } from "./demoMode.js";
 import { hasPool, providerKind } from "./homeData.js";
@@ -29,7 +29,7 @@ import { computeComposerTheme } from "./gradient.js";
 import { DITHER_CELL_CSS } from "./backdropRenderer.js";
 import { dataUrlToBlob, prepareImageFile } from "./imageStore.js";
 import { defaultSettings, inUse, newWriteId, normalizeSettings } from "./settings.js";
-import { findSidebarInner, readThreadContent, scanSidebar, threadKeyFromPath } from "./sidebar.js";
+import { findSidebarFooter, findSidebarInner, LIVE_THREAD_ITEM, readThreadContent, scanSidebar, threadKeyFromPath } from "./sidebar.js";
 import { threadProjectColor } from "./projectColor.js";
 import { stopSprites } from "./spriteClock.js";
 import { assignBotShapes, setBotStyle } from "./botArt.js";
@@ -55,7 +55,9 @@ import {
   SCOPED_PATHS,
 } from "./settingsScopes.js";
 import { createSettledSearch } from "./settledSearch.js";
-import { BOT_STATUS, STATUS_BOT_COLORS, STATUS_ICON, STATUS_WORDS, buildStatusModel, createStatusView, normalizeViewState } from "./statusView.js";
+import { BOT_STATUS, STATUS_BOT_COLORS, STATUS_ICON, STATUS_WORDS, ago, buildStatusModel, createStatusView, normalizeViewState, readRowStatus } from "./statusView.js";
+import { clampText, isRunningSubagent, parseProgressText, subagentTask, tasksForThread } from "./progress.js";
+import { createProgressView } from "./progressView.js";
 
 /** The settings groups Reset puts back: the appearance (background and glass). */
 const APPEARANCE_GROUPS = Object.freeze(["composerGradient", "glass"]);
@@ -82,6 +84,8 @@ const folderName = (row) => row.querySelector(T3_SELECTORS.folderTitle) ?? row;
  *   imageLimits?                           size caps for an uploaded image (the desktop build's are smaller)
  *   desktop?                               running in T3's desktop app (the loader), not the Chrome extension
  *   mirror?() -> stop,                     backup.js mirrorToSync, started with the app and stopped with it
+ *   progressFeed?: { read() -> string|null } the progress text the desktop loader hands over (desktop only)
+ *   now?() -> ms since the epoch            the wall clock (tests)
  *   isAlive?() -> boolean, throttleMs?,
  * }
  */
@@ -116,7 +120,11 @@ export function createT3Plus(deps) {
     bots: [],
     botFeed: null,
     homeFeed: null,
+    /** The loader's progress text as last read, and its tasks (progress.js). */
+    progressText: null,
+    progressTasks: [],
   };
+  const wallNow = deps.now ?? (() => Date.now());
   let objectUrl = null;
   let objectUrlFor = null;
   let warnedOrphans = false;
@@ -342,6 +350,7 @@ export function createT3Plus(deps) {
       botMarker: DEFAULT_BOT_MARKER,
       // A newer t3+ release, while its card is not hidden.
       update: deps.updates?.pending ?? null,
+      jobQueue: win.__t3plusBoot?.jobQueue ?? null,
       // The sample's light version (the Image row's thumbnail on a light page); none for an upload.
       imageLightUrl: sampleLightUrl(),
       // Profiles (their icons and colors), when they are on, and each one's glow color
@@ -385,9 +394,9 @@ export function createT3Plus(deps) {
     else panelStale = true;
   }
 
-  function rememberBots(bots) {
+  function rememberBots(bots, updated = bots) {
     let next = null; // a copy of the list, made once something in it changes
-    for (const bot of bots) {
+    for (const bot of updated) {
       const known = state.knownBots[bot.key];
       const title = knownBotTitle(bot.thread.title);
       // The project color is kept too, so Settings can draw the bot when its row is not on screen.
@@ -433,7 +442,7 @@ export function createT3Plus(deps) {
     // On t3+'s Settings page, the bots its list shows too (whether each is settled, its
     // project, its latest message), after the ones on screen.
     const listed = settingsOpen() ? panelBotKeys() : [];
-    const signature = [openKey, shownProfile, ...ordered.map((b) => `${b.key}|${b.status}|${b.statusLabel}`), ...listed].join("\n");
+    const signature = [openKey, shownProfile, ...progressKeys, ...ordered.map((b) => `${b.key}|${b.status}|${b.statusLabel}`), ...listed].join("\n");
     if (signature === botSignature) return;
     botSignature = signature;
     // The loader already refreshes when the set of threads changes. A job
@@ -445,7 +454,7 @@ export function createT3Plus(deps) {
     try {
       // The open thread too, bot or not: the details card shows its spend.
       // Most wanted first (the loader's feed has a cap): the open thread, then the bots top down.
-      win.__t3plusTell?.("bots", { keys: [...new Set([...(openKey ? [openKey] : []), ...ordered.map((b) => b.key), ...listed])], refresh });
+      win.__t3plusTell?.("bots", { keys: [...new Set([...(openKey ? [openKey] : []), ...progressKeys, ...ordered.map((b) => b.key), ...listed])], refresh });
     } catch {
       // no loader (the Chrome extension)
     }
@@ -479,7 +488,8 @@ export function createT3Plus(deps) {
   // A bot as kept while T3's sidebar is gone: without the rows it was read from, which
   // (the whole sidebar they were in, t3+'s faces on them too) stayed in memory until a
   // sidebar was read again.
-  const withoutRows = (bot) => ({ ...bot, thread: { title: bot.thread.title, folderKey: bot.thread.folderKey } });
+  // Keep the shelf name for Settings' Settled filter when there's no feed entry.
+  const withoutRows = (bot) => ({ ...bot, thread: { title: bot.thread.title, folderKey: bot.thread.folderKey, parent: bot.thread.parent } });
   // Sidebars cleared of bot decoration while bots are off (bots.js clearBotDecoration):
   // once as they go off, not in every check.
   const botsCleared = new WeakSet();
@@ -508,6 +518,7 @@ export function createT3Plus(deps) {
   // text node, badge or aria-label in place without a single childList record.
   let sidebarDirty = true;
   let rowPositions = new WeakMap();
+  let botPositions = new WeakMap();
   const changedRows = new Set();
   function dirtyRow(el, attr) {
     if (sidebarDirty) return;
@@ -529,6 +540,9 @@ export function createT3Plus(deps) {
   }
   function rowChanges(records) {
     const changes = records.filter(({ target, attributeName }) => {
+      // T3 can set the two fade flags in separate frames. Profiles toggle
+      // inert on their own as well, without changing which rows are live.
+      if (attributeName === "inert" && target.getAttribute("aria-hidden") !== "true") return false;
       const el = target.nodeType === 1 ? target : target.parentElement;
       if (!el || el.closest(`[${T3PLUS.ownedAttr}]`)) return false;
       if (attributeName !== T3_ATTRS.threadItem && attributeName !== T3_ATTRS.sidebarRow &&
@@ -545,6 +559,10 @@ export function createT3Plus(deps) {
     lastInner?.removeEventListener("load", onBadgeLoad, true);
     lastInner = inner;
     sidebarDirty = true;
+    // The Needs You card and Settings cache inputs with DOM references.
+    // Never retain a previous sidebar through those caches.
+    needsInputs = [];
+    panelBots = null;
     rowPositions = new WeakMap();
     changedRows.clear();
     if (!inner) return;
@@ -554,7 +572,7 @@ export function createT3Plus(deps) {
     });
     rowObserver.observe(inner, {
       subtree: true, characterData: true,
-      attributeFilter: [T3_ATTRS.sidebarRow, T3_ATTRS.sidebarParent, T3_ATTRS.threadItem, "aria-label", "aria-current", "aria-hidden", "src", "fill", "hidden", "class", "dir", "role"],
+      attributeFilter: [T3_ATTRS.sidebarRow, T3_ATTRS.sidebarParent, T3_ATTRS.threadItem, "aria-label", "aria-current", "aria-hidden", "inert", "src", "fill", "hidden", "class", "dir", "role"],
     });
   }
 
@@ -565,12 +583,14 @@ export function createT3Plus(deps) {
     if (pending?.length) rowChanges(pending);
     const { sidebar } = state.settings;
     const inputs = [sidebar.bots, sidebar.botsDefault, sidebar.botStyle, sidebar.statusBadges, sidebar.subagentShape,
-      sidebar.subagentColor, state.botPrefs, state.manualBots, state.botFeed, demoOn(), demo.active];
+      sidebar.subagentColor, state.botPrefs, state.manualBots, demoOn(), demo.active];
     const repaint = !sidebarInputs || sidebarInputs.known !== state.knownBots || inputs.some((v, i) => v !== sidebarInputs.values[i]);
-    if (sidebarDirty || changedRows.size || repaint) {
+    const feedChanged = state.botFeed !== sidebarInputs?.feed;
+    if (sidebarDirty || changedRows.size || repaint || feedChanged) {
       if (inner) {
-        let local = false;
+        let local = !repaint;
         if (sidebarDirty || !lastScan || demo.active || demoOn()) {
+          local = false;
           lastScan = scanSidebar(inner, demo.active ? { textOf: demo.realText } : {});
           rowPositions = new WeakMap();
           lastScan.threads.forEach(({ row }, i) => rowPositions.set(row, i));
@@ -579,18 +599,21 @@ export function createT3Plus(deps) {
           const threads = lastScan.threads.slice();
           for (const row of changedRows) {
             const i = rowPositions.get(row);
-            threads[i] = { ...threads[i], ...readThreadContent(row) };
+            const content = readThreadContent(row);
+            // A rename can add/remove the marker, changing shape assignments.
+            if (content.title !== threads[i].title) local = false;
+            threads[i] = { ...threads[i], ...content };
           }
           lastScan = { ...lastScan, threads };
-          local = !repaint;
         }
-        paintRows(inner, lastScan, local);
+        if (local) patchRows(lastScan, feedChanged);
+        else paintRows(inner, lastScan);
       } else if (lastScan) {
         // Keep the names for the breadcrumb without retaining the detached list.
         state.bots = state.bots.map(withoutRows);
         lastScan = null;
       }
-      sidebarInputs = { values: inputs, known: state.knownBots }; // after rememberBots
+      sidebarInputs = { values: inputs, known: state.knownBots, feed: state.botFeed }; // after rememberBots
       sidebarDirty = false;
       changedRows.clear();
     }
@@ -604,7 +627,41 @@ export function createT3Plus(deps) {
     syncHoverCards();
   }
 
-  function paintRows(inner, scan, local) {
+  // A new preview or a status change doesn't affect membership, child counts
+  // or avatar assignment. Keep those and only repaint rows whose input changed.
+  function patchRows(scan, feedChanged) {
+    if (!state.settings.sidebar.bots || !state.bots.length) return;
+    const updated = [];
+    for (const row of changedRows) {
+      const i = botPositions.get(row);
+      if (i === undefined) continue;
+      const thread = scan.threads[rowPositions.get(row)];
+      const status = readRowStatus(thread, null, thread.folderKey ? () => folderTitleIn(scan, thread.folderKey) : null);
+      if (!updated.length) state.bots = state.bots.slice();
+      const bot = { ...state.bots[i], thread, status: BOT_STATUS[status], statusLabel: STATUS_WORDS[status] };
+      state.bots[i] = bot;
+      updated.push(bot);
+    }
+    if (updated.length) {
+      projectColors(scan, updated);
+      rememberBots(state.bots, updated);
+    }
+    if (feedChanged) {
+      const before = sidebarInputs.feed?.entries;
+      const after = state.botFeed?.entries;
+      for (const bot of state.bots) {
+        if (changedRows.has(bot.thread.row)) continue;
+        const id = threadIdFromKey(bot.key);
+        const a = before?.get(id);
+        const b = after?.get(id);
+        if (a === b) continue;
+        if (a?.text !== b?.text || a?.role !== b?.role || a?.subagents?.length || b?.subagents?.length) updated.push(bot);
+      }
+    }
+    if (updated.length) paintBots({ threads: updated.map((b) => b.thread) }, updated);
+  }
+
+  function paintRows(inner, scan) {
     // The machines threads run on (Settings offers each one its own settings).
     for (const thread of scan.threads) {
       if (seenDevices.size >= 16) break;
@@ -620,40 +677,34 @@ export function createT3Plus(deps) {
       return titles.get(key);
     };
     const bots = sidebar.bots ? classifyBots(scan, DEFAULT_BOT_MARKER, state.manualBots, sidebar.botsDefault, folderTitle) : [];
-    // A title gaining or losing the bot marker changes the shape assignment.
-    // Otherwise an edit to one row only needs to paint that row.
-    if (local && (bots.length !== state.bots.length || bots.some((b, i) => b.thread.row !== state.bots[i].thread.row))) local = false;
-    const updated = local ? bots.filter((b, i) => {
-      if (changedRows.has(b.thread.row)) return true;
-      b.projectColor = state.bots[i].projectColor;
-      return false;
-    }) : bots;
+    botPositions = new WeakMap();
+    bots.forEach((bot, i) => botPositions.set(bot.thread.row, i));
     // A bot wears its project's color (the badge T3 draws for the project) unless one was picked for it.
-    projectColors(scan, updated);
+    projectColors(scan, bots);
     state.bots = bots;
     // Dealt with the Status view's bots that T3's list does not show (syncStatus).
-    if (!local) assignBotShapes(bots.map((b) => b.key).concat(statusDraw.bots));
-    const shown = demoBots(updated);
+    assignBotShapes(bots.map((b) => b.key).concat(statusDraw.bots));
     if (sidebar.bots) {
-      decorateBotRows(
-        doc,
-        local ? { threads: updated.map((bot) => bot.thread) } : scan,
-        shown,
-        paintedPrefs(local ? bots : shown),
-        (key) => (demoOn() ? demo.label("botMessage", key) : botPreviewText(state.botFeed, key)),
-        // Screenshot mode: the strip's tooltip lists subagent titles, so they get stand-ins.
-        (key) => {
-          const subs = botSubagents(state.botFeed, key);
-          return demoOn() ? subs.map((s, i) => ({ ...s, title: demo.label("title", s.title || `${key}#${i}`) })) : subs;
-        },
-        { shape: sidebar.subagentShape, color: sidebar.subagentColor },
-      );
+      paintBots(scan, demoBots(bots));
       rememberBots(bots);
       botsCleared.delete(inner);
     } else if (!botsCleared.has(inner)) {
       clearBotDecoration(inner);
       botsCleared.add(inner);
     }
+  }
+
+  function paintBots(scan, bots) {
+    const { sidebar } = state.settings;
+    decorateBotRows(
+      doc, scan, bots, paintedPrefs(state.bots),
+      (key) => (demoOn() ? demo.label("botMessage", key) : botPreviewText(state.botFeed, key)),
+      (key) => {
+        const subs = botSubagents(state.botFeed, key);
+        return demoOn() ? subs.map((s, i) => ({ ...s, title: demo.label("title", s.title || `${key}#${i}`) })) : subs;
+      },
+      { shape: sidebar.subagentShape, color: sidebar.subagentColor },
+    );
   }
 
   // ---------- The Status view (statusView.js) ----------
@@ -702,8 +753,8 @@ export function createT3Plus(deps) {
   function openThread(key) {
     const inner = findSidebarInner(doc);
     const item = inner && (win.CSS?.escape
-      ? inner.querySelector(`[${T3_ATTRS.threadItem}="${win.CSS.escape(key)}"]`)
-      : [...inner.querySelectorAll(T3_SELECTORS.threadItem)].find((el) => el.getAttribute(T3_ATTRS.threadItem) === key));
+      ? inner.querySelector(`${LIVE_THREAD_ITEM}[${T3_ATTRS.threadItem}="${win.CSS.escape(key)}"]`)
+      : [...inner.querySelectorAll(LIVE_THREAD_ITEM)].find((el) => el.getAttribute(T3_ATTRS.threadItem) === key));
     const row = item?.querySelector(T3_SELECTORS.sidebarRow);
     // Inert only because the Status view hides T3's list: still T3's own navigation
     // (inert lifted for the click), not an address pushed past T3's router.
@@ -872,7 +923,7 @@ export function createT3Plus(deps) {
 
   function syncStatus() {
     const inner = lastInner?.isConnected ? lastInner : null;
-    const footer = inner?.querySelector(T3_SELECTORS.sidebarFooter) ?? null;
+    const footer = findSidebarFooter(inner);
     // Profiles only: no Status view and no button for it (the view picked is kept for later).
     const allowed = !state.settings.general.profilesOnly;
     const on = allowed && state.view.view === "status";
@@ -892,7 +943,7 @@ export function createT3Plus(deps) {
     if (statusView.element.isConnected !== Boolean(list)) deps.profiles?.landNow?.();
     if (!list) {
       showT3List();
-      if (statusView.element.isConnected) statusView.element.remove();
+      if (statusView.element.parentNode) statusView.element.remove();
       statusDraw.reset();
       return;
     }
@@ -915,23 +966,33 @@ export function createT3Plus(deps) {
     statusDraw.draw(scan, profilesOn() && shownProfile ? shownProfile : null, state.settings.sidebar);
   }
 
-  // The thread feed is read only while the view is on screen: on arrival, then every
-  // couple of seconds (the loader publishes it when asked, from T3's database).
+  // Status and Needs You share one feed. The smaller home card can poll less often.
   const THREADS_FEED_MS = 2000;
+  const NEEDS_FEED_MS = 10_000;
+  const needsVisible = () => home.element.isConnected && state.settings.home.widgets && state.settings.home.needsYou;
+  const needsFeedDue = () => threadsFeedDue() && nowMs() - threadsAt >= NEEDS_FEED_MS - 200;
   let threadsLoading = false;
+  let threadsAgain = false;
   let threadsAt = -Infinity;
   // A little under the clock's tick, so each tick reads (timers run a little early or late).
   const threadsFeedDue = () => Boolean(deps.threadsFeed) && !threadsLoading && doc.visibilityState !== "hidden" && nowMs() - threadsAt > THREADS_FEED_MS - 200;
   async function refreshThreadsFeed() {
+    if (threadsLoading) {
+      threadsAgain = true;
+      return;
+    }
     threadsLoading = true;
-    threadsAt = nowMs();
     try {
-      // A failed read keeps the copy there is, as the other feeds do (the view's clock asks again).
-      const next = await deps.threadsFeed.load().catch(() => null);
-      if (!stopped && next && next !== state.threadsFeed) {
-        state.threadsFeed = next;
-        if (statusView.element.isConnected) watcher.schedule();
-      }
+      // A newer snapshot may arrive before the pending read has resolved.
+      do {
+        threadsAgain = false;
+        threadsAt = nowMs();
+        const next = await deps.threadsFeed.load().catch(() => null);
+        if (!stopped && next && next !== state.threadsFeed) {
+          state.threadsFeed = next;
+          if (statusView.element.isConnected || needsVisible()) watcher.schedule();
+        }
+      } while (threadsAgain && !stopped && (statusView.element.isConnected || needsVisible()));
     } finally {
       threadsLoading = false;
     }
@@ -939,9 +1000,12 @@ export function createT3Plus(deps) {
   let statusTimer = null;
   function followStatusClock() {
     // While the view shows: the feed's next read, and ages that grow without any change.
-    const wanted = statusView.element.isConnected && !stopped;
+    const wanted = !stopped && (statusView.element.isConnected || (deps.threadsFeed && needsVisible()));
     if (wanted && statusTimer === null) statusTimer = win.setInterval(() => {
-      if (!stopped && doc.visibilityState !== "hidden" && statusView.element.isConnected) timed("status", syncStatus);
+      if (stopped || doc.visibilityState === "hidden") return;
+      if (statusView.element.isConnected) timed("status", syncStatus);
+      else if (needsVisible() && needsFeedDue()) refreshThreadsFeed();
+      if (needsVisible() && needsMinute !== Math.floor(Date.now() / 60000)) watcher.schedule();
     }, THREADS_FEED_MS);
     else if (!wanted && statusTimer !== null) {
       win.clearInterval(statusTimer);
@@ -1253,24 +1317,73 @@ export function createT3Plus(deps) {
     clearHeroVars();
     // T3 often drops the cards itself (navigation re-renders the overlay), so the
     // tooltip is hidden whether or not they were still in the page.
-    if (home.element.isConnected) home.element.remove();
+    if (home.element.parentNode) home.element.remove();
     home.hide();
   }
   const setInline = (el, name, value) => {
     if (el.style.getPropertyValue(name) !== value) el.style.setProperty(name, value);
   };
 
+  /**
+   * The Needs You card's rows: the Status view's "Needs you" group (T3's rows over the
+   * thread feed), for the open profile, named as the sidebar names them (a bot without its
+   * marker, screenshot mode's stand-ins). Null when there is nothing to build it from yet.
+   */
+  let needsInputs = [];
+  let needsMinute = -1;
+  let cachedNeeds = null;
+  function needsForHome() {
+    const scan = lastScan;
+    const now = Date.now();
+    needsMinute = Math.floor(now / 60000);
+    if (needsFeedDue()) refreshThreadsFeed();
+    const profile = profilesOn() && shownProfile ? shownProfile : null;
+    const profiles = profile ? deps.profiles.state : null;
+    const inputs = [scan, state.threadsFeed, profiles, profile, demoOn(), needsMinute];
+    if (inputs.every((v, i) => v === needsInputs[i])) return cachedNeeds;
+    needsInputs = inputs;
+    if (!scan && !state.threadsFeed) return (cachedNeeds = null);
+    const folderTitles = new Map([...(scan?.folders.keys() ?? [])].map((key) => [key, folderTitleIn(scan, key)]));
+    const groups = buildStatusModel({
+      needsOnly: true,
+      scan,
+      feed: state.threadsFeed,
+      folderTitles,
+      include: (folderKey, fromList) => !profiles || (folderKey === null ? fromList : profileOf(profiles, folderKey) === profile),
+    });
+    const waiting = groups.find((g) => g.id === "needs")?.rows ?? [];
+    const rows = waiting.slice(0, 3).map((r) => {
+      const marked = parseBotTitle(r.title, DEFAULT_BOT_MARKER);
+      const title = marked ? marked.label : r.title;
+      return {
+        key: r.key,
+        status: r.status,
+        word: STATUS_WORDS[r.status],
+        title: demoOn() ? demo.label(marked ? "bot" : "title", title || r.key) : title,
+        project: demoOn() && r.project ? demo.label("project", r.project) : r.project,
+        ago: ago(r.at, now),
+      };
+    });
+    cachedNeeds = { rows, total: waiting.length };
+    return cachedNeeds;
+  }
+
+  const wantsHome = () => Boolean(deps.homeFeed && state.settings.home.widgets && showsAnyCard(state.settings.home));
   function syncHome() {
     // Without a feed (a build with no feed folder) the cards could only ever wait, and
     // T3's own usage rows, which they replace, stay as T3 draws them.
-    const widgets = Boolean(state.settings.home.widgets && deps.homeFeed);
+    // Every card turned off (Settings → t3+ → Widgets) is the same as the widgets off.
+    const requested = wantsHome();
+    const widgets = requested && showsAnyCard(state.settings.home, state.homeFeed);
     // Whether the widgets are on at all, whatever the page: content.css centers any
     // new-thread composer by it together with T3's own hero class, so the centering comes
     // and goes in the same style pass as T3's layout (no frame with T3's room on a hero,
     // or t3+'s zero on a thread).
     if (doc.documentElement.hasAttribute(T3PLUS.widgetsAttr) !== widgets) doc.documentElement.toggleAttribute(T3PLUS.widgetsAttr, widgets);
-    const hero = widgets ? findHero() : null;
-    if (!hero) {
+    const hero = requested ? findHero() : null;
+    if (!hero || !widgets) {
+      // Keep the native layout until at least one selected provider reports.
+      if (hero && homeFeedDue()) refreshHomeFeed();
       leaveHero();
       return;
     }
@@ -1283,7 +1396,14 @@ export function createT3Plus(deps) {
     if (!doc.documentElement.hasAttribute(T3PLUS.homeAttr)) doc.documentElement.setAttribute(T3PLUS.homeAttr, "");
     // Filled before measuring: placed while still empty, the block moved again
     // once the cards arrived.
-    home.update({ feed: state.homeFeed, cell: ditherCell() });
+    home.update({
+      feed: state.homeFeed,
+      cell: ditherCell(),
+      show: state.settings.home,
+      needs: state.settings.home.needsYou !== false ? needsForHome() : null,
+      // Screenshot mode covers project names on the Projects card as it does in the sidebar.
+      projectLabel: demoOn() ? (title) => demo.label("project", title) : null,
+    });
     // The cards are exactly as wide as the composer: content.css hangs them from its stack
     // (left and right 0), so no width is measured or written (a width written in the check
     // lagged a frame behind a resize, and came out narrower on a narrow window).
@@ -1318,6 +1438,172 @@ export function createT3Plus(deps) {
     // Fetched only while the widgets are on screen: on arrival when the copy is
     // older than one poll, then every poll while they stay.
     if (homeFeedDue()) refreshHomeFeed();
+  }
+
+  // ---------- Progress strip (above a thread's composer) ----------
+  // Long-running work the open thread waits on: tasks reported through files
+  // (the desktop loader hands them over as window.__t3plusFeeds.progress) and the
+  // thread's own subagents (from the bot feed). Desktop only: the Chrome
+  // extension cannot read the files.
+  const progressOn = () => Boolean(deps.progressFeed) && state.settings.progress.enabled;
+  function dismissProgress(key, updatedAt) {
+    if (key.startsWith("queue-")) {
+      if (queueTasks.get(key)?.updatedAt === updatedAt) queueTasks.delete(key);
+    } else tellLoader("progress-dismiss", { key, updatedAt });
+  }
+  const makeProgressView = (suffix = "") =>
+    createProgressView({
+      doc,
+      win,
+      now: wallNow,
+      suffix,
+      // A finished task held its 4 seconds, or a failed or stale one was dismissed:
+      // the loader deletes its file (only one it listed itself).
+      onEnded: dismissProgress,
+      onDismiss: dismissProgress,
+    });
+  // The open thread's strip, and one per side chat beside it (thread id -> strip).
+  const progress = makeProgressView();
+  const sideProgress = new Map();
+  let progressKeys = [];
+  // Jobs explicitly attached to a thread get the same strip as t3p reports.
+  // Keep only display data. Never put command lines, paths or logs in a task.
+  let queueTasks = new Map();
+  function jobProgress(jobs) {
+    if (stopped) return;
+    const next = new Map();
+    for (const job of jobs) {
+      if (!job.owner || !["process", "external"].includes(job.kind) || !Number.isFinite(job.startedAt)) continue;
+      const key = `queue-${job.id}-${job.attempt}`;
+      const terminal = job.phase === "done" || job.phase === "failed";
+      // Don't replay history when opening an existing queue.
+      if (terminal ? !queueTasks.has(key) : job.phase !== "running") continue;
+      next.set(key, {
+        key, source: "queue", showIn: [job.owner],
+        title: clampText(job.title, PROGRESS_LIMITS.title) || "Queued job",
+        state: terminal ? job.phase : "running",
+        stale: null, parts: null, steps: null, step: null,
+        percent: Number.isFinite(job.progress) ? job.progress : null,
+        detail: "", message: job.phase === "failed" ? "Check Job queue for details." : "",
+        startedAt: job.startedAt, updatedAt: job.finishedAt ?? job.lastReportAt ?? job.startedAt,
+        endedAt: job.finishedAt ?? null,
+      });
+    }
+    if (queueTasks.size === next.size && [...next].every(([k, v]) => {
+      const old = queueTasks.get(k);
+      return old?.state === v.state && old.updatedAt === v.updatedAt && old.percent === v.percent;
+    })) return;
+    queueTasks = next;
+    if (progressOn()) watcher.schedule();
+  }
+  let sideProgressCount = 0;
+  const progressViews = () => [progress, ...sideProgress.values()];
+  let subagentPoll = null;
+  let subagentDue = null;
+  let subagentWakeAt = null;
+  let progressScan = null;
+  let progressRoute = null;
+  let watchingTurn = false;
+  function readProgress() {
+    let text = null;
+    try {
+      text = deps.progressFeed?.read() ?? null;
+    } catch {
+      text = null;
+    }
+    if (text === state.progressText) return false;
+    state.progressText = text;
+    state.progressTasks = parseProgressText(text);
+    return true;
+  }
+  const progressMask = (kind, s) => demo.label(kind === "note" ? "botMessage" : kind === "step" ? "step" : "title", s);
+  // A docked composer's stack: never the new-thread page's (its hero is centered).
+  const progressStack = (overlay) => (overlay && !overlay.matches(T3_SELECTORS.heroOverlay) ? overlay.querySelector(T3_SELECTORS.composerStack) : null);
+  function syncProgress() {
+    const key = threadKeyFromPath(routePath());
+    const overlays = progressOn() && key ? [...doc.querySelectorAll(T3_SELECTORS.composerOverlay)] : [];
+    // The open thread's composer, and each side chat's (the pane names its thread).
+    const overlay = overlays.find((o) => !o.closest(T3_SELECTORS.sideChatPane)) ?? null;
+    const stack = progressStack(overlay);
+    const sides = new Map();
+    for (const o of overlays) {
+      const id = o.closest(T3_SELECTORS.sideChatPane)?.getAttribute("data-side-chat-pane");
+      const s = id && !sides.has(id) ? progressStack(o) : null;
+      if (s) sides.set(id, { overlay: o, stack: s });
+    }
+    if (stack || sides.size) readProgress();
+    const threadId = key ? threadIdFromKey(key) : null;
+    const environmentId = key ? key.slice(0, key.length - threadId.length - 1) : "";
+    const nextKeys = [...sides.keys()].map((id) => `${environmentId}:${id}`);
+    if (nextKeys.length !== progressKeys.length || nextKeys.some((k, i) => k !== progressKeys[i])) {
+      progressKeys = nextKeys;
+      followBots(state.bots);
+    }
+    const now = wallNow();
+    const starts = [];
+    let subRow = false;
+    const syncOne = (view, at, id, rowKey, skip) => {
+      const tasks = at ? tasksForThread(state.progressTasks, id).filter((t) => !skip(t)) : [];
+      if (at) for (const task of queueTasks.values()) if (task.showIn[0] === id) tasks.push(task);
+      const subs = at ? botSubagents(state.botFeed, rowKey) : [];
+      const sub = at ? subagentTask(subs, id, now) : null;
+      if (sub) tasks.push(sub);
+      view.sync({
+        stack: at?.stack ?? null,
+        overlay: at?.overlay ?? null,
+        threadId: id,
+        tasks,
+        subagentFailure: at ? state.botFeed?.entries.get(id)?.subagentFailure : null,
+        solid: !state.settings.glass.enabled,
+        cell: ditherCell(),
+        // T3's dictation pill owns that spot while it is up.
+        muted: Boolean(at?.overlay.querySelector(T3_SELECTORS.dictationPill)),
+        mask: demoOn() ? progressMask : null,
+      });
+      if (sub) subRow = true;
+      if (at && !sub) starts.push(...subs.filter(isRunningSubagent).map((s) => Date.parse(s.startedAt ?? "")).filter(Number.isFinite));
+    };
+    // A side chat's own task shows above its own composer, not again in the thread beside it.
+    syncOne(progress, stack ? { overlay, stack } : null, threadId, key, (t) => t.showIn[0] !== threadId && sides.has(t.showIn[0]));
+    for (const [id, view] of sideProgress) {
+      if (sides.has(id)) continue;
+      view.destroy();
+      sideProgress.delete(id);
+    }
+    for (const [id, at] of sides) {
+      if (!sideProgress.has(id)) sideProgress.set(id, makeProgressView(`-side-${(sideProgressCount += 1)}`));
+      syncOne(sideProgress.get(id), at, id, `${environmentId}:${id}`, () => false);
+    }
+    // Discover subagents during a running turn even on ordinary (non-bot)
+    // threads. Reuse the sidebar scan and avoid a lookup on every paint.
+    const activeKey = stack && deps.botFeed ? key : null;
+    if (progressScan !== lastScan || progressRoute !== activeKey) {
+      progressScan = activeKey ? lastScan : null;
+      progressRoute = activeKey;
+      const current = activeKey && lastScan?.threads.find((thread) => thread.key === activeKey);
+      watchingTurn = Boolean(current && readRowStatus(current, null, null, false) === "working");
+    }
+    const poll = Boolean(deps.botFeed && (watchingTurn || subRow || starts.length));
+    if (poll && subagentPoll === null) subagentPoll = win.setInterval(() => {
+      if (!doc.hidden && nowMs() - botFeedAt >= PROGRESS_LIMITS.subagentPollMs - 100) refreshBotFeed();
+    }, PROGRESS_LIMITS.subagentPollMs);
+    else if (!poll && subagentPoll !== null) {
+      win.clearInterval(subagentPoll);
+      subagentPoll = null;
+    }
+    // A subagent still short of the 20 s mark: look again when it reaches it.
+    const delay = PROGRESS_LIMITS.subagentDelayMs;
+    const due = starts.length ? Math.min(...starts) + delay : null;
+    if (due !== subagentWakeAt) {
+      if (subagentDue !== null) win.clearTimeout(subagentDue);
+      subagentDue = null;
+      subagentWakeAt = due;
+      // Clamp clock skew so an invalid future timestamp cannot overflow setTimeout.
+      if (due !== null && due > now) subagentDue = win.setTimeout(() => {
+        subagentWakeAt = subagentDue = null;
+        watcher.schedule();
+      }, Math.min(delay, due - now) + 50);
+    }
   }
 
   // ---------- Layout changes ----------
@@ -1450,7 +1736,7 @@ export function createT3Plus(deps) {
     const section = card?.querySelector(T3_SELECTORS.threadDetailsUsage) ?? null;
     const picker = section ? doc.querySelector(T3_SELECTORS.modelPicker) : null;
     const kind = picker ? providerKind(picker.getAttribute("aria-label") ?? picker.textContent) : null;
-    const eligible = Boolean(section && kind && state.settings.home.widgets && !doc.documentElement.hasAttribute(T3PLUS.homeAttr));
+    const eligible = Boolean(section && kind && state.settings.home.widgets && state.settings.home[kind + "Pool"] !== false && !doc.documentElement.hasAttribute(T3PLUS.homeAttr));
     // The feed is fetched for the card even before there is one to show.
     if (eligible && homeFeedDue()) refreshHomeFeed();
     // T3's own rows are replaced only by a pool t3+ can draw: with no feed (a build
@@ -1462,7 +1748,7 @@ export function createT3Plus(deps) {
     // The pool changes the card's height: whether it reaches beside the composer is decided
     // again (t3+'s own nodes coming and going start no check of their own).
     if (!show) {
-      if (detailsPool.element.isConnected) {
+      if (detailsPool.element.parentNode) {
         detailsPool.element.remove();
         moved();
       }
@@ -1511,6 +1797,8 @@ export function createT3Plus(deps) {
         if (!next || next === state.homeFeed || stopped) continue;
         state.homeFeed = next;
         changed = true;
+        // Settings' Widgets row offers only the cards with something to show.
+        panelChanged();
       } while (homeAgain && !stopped);
     } finally {
       homeLoading = false;
@@ -1621,6 +1909,8 @@ export function createT3Plus(deps) {
       }
     }
     if (panelStale && builtPanel?.element.isConnected) updatePanel();
+    // The Widgets row says which cards have data: read the feed if it is due.
+    if (builtPanel?.element.isConnected && homeFeedDue()) refreshHomeFeed();
   }
 
   // While t3+'s section is open, T3's sections in the page's column and the header's page
@@ -1695,8 +1985,7 @@ export function createT3Plus(deps) {
     timed("sidebar", syncSidebar);
     timed("profiles", () => deps.profiles?.sync(lastInner, rowPositions));
     timed("status", syncStatus);
-    timed("settled", () => settledSearch.sync({ inner: lastInner?.isConnected ? lastInner : null, enabled: Boolean(deps.desktop) && state.settings.sidebar.settledSearch }));
-    followStatusClock();
+    timed("settled", () => settledSearch.sync({ inner: lastInner?.isConnected ? lastInner : null, enabled: Boolean(deps.desktop) && state.settings.sidebar.settledSearch && !demoOn() }));
     timed("layout", watchLayout);
     const measure = measureDue;
     measureDue = false;
@@ -1704,6 +1993,8 @@ export function createT3Plus(deps) {
     // the glow is centered on where the composer ends up. Measured the other way
     // round, the glow kept the composer's old spot and sat too low behind the cards.
     timed("home", syncHome);
+    followStatusClock();
+    timed("progress", syncProgress);
     timed("dither", () => syncDither(measure));
     timed("details", syncThreadDetails);
     // T3's chart is on its Usage page only: looked for there (and dropped once it is gone).
@@ -1934,9 +2225,15 @@ export function createT3Plus(deps) {
     setGlassStrength: (strength) => persist(glass({ strength })),
     setSidebarFeature: (name, on) => persist((s) => ({ ...s, sidebar: { ...s.sidebar, [name]: on } })),
     setHomeWidgets: (on) => persist((s) => ({ ...s, home: { ...s.home, widgets: on } })),
+    setJobQueue: (on) => tellLoader("jobQueueSwitch", { on }),
+    /** One home card on or off (homeWidgets.js HOME_CARDS key). */
+    setHomeCard: (key, on) => persist((s) => ({ ...s, home: { ...s.home, [key]: on } })),
+    /** The home cards' order (a comma list of their keys), dragged on the home page or in Settings. */
+    setHomeOrder: (order) => persist((s) => ({ ...s, home: { ...s.home, order } })),
     setDemo: (on) => persist((s) => ({ ...s, demo: { ...s.demo, enabled: on } })),
     // Profiles only turns profiles on (they are what it keeps).
     setProfilesOnly: (on) => persist((s) => ({ ...s, general: { ...s.general, profilesOnly: on }, sidebar: on ? { ...s.sidebar, profiles: true } : s.sidebar })),
+    setProgress: (on) => persist((s) => ({ ...s, progress: { ...s.progress, enabled: on } })),
     async chooseImage(file) {
       state.message = "Preparing image…";
       render();
@@ -2088,8 +2385,8 @@ export function createT3Plus(deps) {
   // t3+'s Settings section, built the first time it is wanted (Settings opened, or asked
   // for through app.panel): most windows never open it, and it is hundreds of elements.
   let builtPanel = null;
-  const getPanel = () => (builtPanel ??= createAppearancePanel(doc, actions, { desktop: Boolean(deps.desktop), version: deps.version ?? null }));
-  const home = createHomeView(doc);
+  const getPanel = () => (builtPanel ??= createAppearancePanel(doc, actions, { desktop: Boolean(deps.desktop), version: deps.version ?? null, jobQueue: Boolean(win.__t3plusBoot?.jobQueue) }));
+  const home = createHomeView(doc, { onReorder: (order) => actions.setHomeOrder(order), onOpen: (key) => openThread(key) });
   const detailsPool = createHomeView(doc, { variant: "pool" });
   const usageDither = createUsageDither(doc);
 
@@ -2100,6 +2397,7 @@ export function createT3Plus(deps) {
   // changed. A change to a list itself (one mounted or swapped) is no streaming.
   const owned = (node) => node.nodeType === 1 && node.hasAttribute(T3PLUS.ownedAttr);
   const localEdits = [T3_SELECTORS.composerEditor, T3_SELECTORS.terminalScreen, T3_SELECTORS.commandPaletteOpen, T3_SELECTORS.modelPickerOpen].join(", ");
+  let chatActivity = false;
   const isNoise = (record) => {
     // Screenshot mode covers message text too: from the records themselves once its first
     // pass has run (onRecords below), until then in a full check.
@@ -2110,7 +2408,10 @@ export function createT3Plus(deps) {
     const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
     // Virtualized rows also mount directly on the scrolling element. Replacing
     // the list or editor itself still changes its parent and gets a full check.
-    if (el?.closest(T3_SELECTORS.messageList)) return true;
+    if (el?.closest(T3_SELECTORS.messageList)) {
+      chatActivity = true;
+      return true;
+    }
     if (!demoOn() && el?.closest(localEdits)) return true;
     if (el?.closest(`[${T3PLUS.ownedAttr}]`)) return true;
     // A remounted row can lose its avatar while retaining all of T3's children.
@@ -2184,11 +2485,12 @@ export function createT3Plus(deps) {
   }
   /** Something on screen reads the bot feed: bot rows, or the open thread's spend in its details. */
   // (On t3+'s Settings page, its list of bots: whether each is settled, for its filter.)
-  const botFeedWanted = () => state.bots.length > 0 || detailsPool.element.isConnected || Boolean(builtPanel?.element.isConnected);
+  const botFeedWanted = () => state.bots.length > 0 || detailsPool.element.isConnected || Boolean(builtPanel?.element.isConnected) || (progressOn() && threadKeyFromPath(routePath()) !== null);
   let botLoading = false;
   let botAgain = false;
   async function refreshBotFeed() {
-    if (!deps.botFeed || stopped || (!state.settings.sidebar.bots && !detailsPool.element.isConnected)) return;
+    // The open thread's subagents (the progress strip) come from the same feed, bots or not.
+    if (!deps.botFeed || stopped || (!state.settings.sidebar.bots && !detailsPool.element.isConnected && !progressOn())) return;
     // One read at a time, like the home feed: overlapping reads (a state change, the
     // poll, new files from the loader) could land out of order.
     if (botLoading) {
@@ -2219,7 +2521,7 @@ export function createT3Plus(deps) {
   const onVisibility = () => {
     if (doc.visibilityState !== "visible") return;
     if (botFeedWanted()) refreshBotFeed();
-    if (findHero() || detailsPool.element.isConnected) refreshHomeFeed();
+    if ((wantsHome() && findHero()) || detailsPool.element.isConnected) refreshHomeFeed();
   };
 
   const api = {
@@ -2279,6 +2581,11 @@ export function createT3Plus(deps) {
     settledResults(message) {
       if (!stopped) settledSearch.receive(message);
     },
+    jobProgress,
+    jobQueueChanged() {
+      if (!win.__t3plusBoot?.jobQueue?.on) jobProgress([]);
+      if (!stopped) panelChanged();
+    },
     /** The desktop loader's latest t3+ release (after its daily check). */
     updateInfo(info) {
       if (!stopped) deps.updates?.set(info);
@@ -2299,9 +2606,11 @@ export function createT3Plus(deps) {
     feedsUpdated(kinds = null) {
       if (stopped) return;
       const handed = (kind) => !Array.isArray(kinds) || kinds.includes(kind);
+      // New progress text: the strip follows in the next check.
+      if (handed("progress") && readProgress()) watcher.schedule();
       if (handed("bots") && botFeedWanted()) refreshBotFeed();
-      if (handed("home") && (findHero() || detailsPool.element.isConnected)) refreshHomeFeed();
-      if (handed("threads") && state.view.view === "status" && deps.threadsFeed && !threadsLoading) refreshThreadsFeed();
+      if (handed("home") && ((wantsHome() && findHero()) || detailsPool.element.isConnected || builtPanel?.element.isConnected)) refreshHomeFeed();
+      if (handed("threads") && (state.view.view === "status" || needsVisible()) && deps.threadsFeed) refreshThreadsFeed();
     },
     get panel() {
       return getPanel();
@@ -2399,7 +2708,15 @@ export function createT3Plus(deps) {
       }
       if (deps.homeFeed) {
         const homeTimer = win.setInterval(() => {
-          if (doc.visibilityState !== "hidden" && state.settings.home.widgets && (findHero() || detailsPool.element.isConnected)) refreshHomeFeed();
+          if (doc.visibilityState === "hidden") return;
+          const { widgets, codexPool, claudePool, claudeSession } = state.settings.home;
+          if ((wantsHome() && findHero()) || detailsPool.element.isConnected) refreshHomeFeed();
+          else if (chatActivity && widgets && (codexPool || claudePool || claudeSession)) {
+            // Keep the history line populated between Home visits. The loader
+            // shares its five-minute limit across all visible windows.
+            tellLoader("ask", { kind: "home", hidden: false });
+          }
+          chatActivity = false;
         }, HOME_FEED_POLL_MS);
         unsubscribers.push(() => win.clearInterval(homeTimer));
       }
@@ -2444,6 +2761,7 @@ export function createT3Plus(deps) {
     },
     stop() {
       stopped = true;
+      win.__t3QueueDispose?.();
       navigation.cancel();
       idlePanel?.();
       idlePanel = null;
@@ -2452,6 +2770,7 @@ export function createT3Plus(deps) {
       watchRows(null);
       sidebarInputs = botOrderInputs = panelBots = null;
       lastScan = markedSection = null;
+      progressScan = null;
       for (const t of botFeedQueue.splice(0)) win.clearTimeout(t);
       stopSprites();
       for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
@@ -2461,6 +2780,12 @@ export function createT3Plus(deps) {
       settingsNav.element.remove();
       home.element.remove();
       home.destroy();
+      for (const view of progressViews()) view.destroy();
+      sideProgress.clear();
+      if (subagentPoll !== null) win.clearInterval(subagentPoll);
+      if (subagentDue !== null) win.clearTimeout(subagentDue);
+      subagentPoll = null;
+      subagentDue = null;
       detailsPool.element.remove();
       detailsPool.destroy();
       usageDither.clear();

@@ -58,6 +58,7 @@ export function createSettledSearch({ doc, win, ask, open }) {
     if (!q) {
       drawn = null;
       list.replaceChildren();
+      setAttr(list, "inert", null);
       setHidden(list, true);
       setText(note, "");
       setHidden(note, true);
@@ -76,7 +77,9 @@ export function createSettledSearch({ doc, win, ask, open }) {
             meta ? h("span", { class: "t3plus-settled-hit-meta", text: meta }) : null,
             r.snippet ? h("span", { class: "t3plus-settled-hit-snippet", text: r.snippet }) : null,
           ]);
-          hit.addEventListener("click", () => open(r.key, hit));
+          hit.addEventListener("click", () => {
+            if (hit.isConnected && answer?.id === asked) open(r.key, hit);
+          });
           return hit;
         }),
       );
@@ -84,10 +87,13 @@ export function createSettledSearch({ doc, win, ask, open }) {
     }
     const waiting = !answer || answer.id !== asked || timer !== null;
     const shown = answer?.results.length ?? 0;
+    // Keep old results in place but block clicks, Tab and pending navigation
+    // with one change to the list, regardless of how many hits it contains.
+    setAttr(list, "inert", waiting && shown ? "" : null);
     let text = "";
-    if (waiting && !shown) text = "Searching…";
-    else if (!waiting && answer.ok === false) text = "Could not search. Try again.";
-    else if (!waiting && !shown) text = "No settled threads match.";
+    if (waiting) text = "Searching…";
+    else if (answer.ok === false) text = "Could not search. Try again.";
+    else if (!shown) text = "No settled threads match.";
     else if (answer?.more) text = `The newest ${shown} that match.`;
     setText(note, text);
     setHidden(note, !text);
@@ -103,7 +109,8 @@ export function createSettledSearch({ doc, win, ask, open }) {
   element.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return; // T3's and t3+'s shortcuts
     e.stopPropagation();
-    const all = hits();
+    if (e.isComposing || !["Escape", "ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
+    const all = answer?.id === asked ? hits() : [];
     const at = all.indexOf(doc.activeElement);
     if (e.key === "Escape") {
       e.preventDefault();
@@ -118,7 +125,7 @@ export function createSettledSearch({ doc, win, ask, open }) {
     } else if (e.key === "ArrowUp" && at >= 0) {
       e.preventDefault();
       (at === 0 ? input : all[at - 1]).focus();
-    } else if (e.key === "Enter" && e.target === input && all.length && answer?.id === asked) {
+    } else if (e.key === "Enter" && e.target === input && all.length) {
       e.preventDefault();
       all[0].click();
     }
@@ -159,7 +166,9 @@ export function createSettledSearch({ doc, win, ask, open }) {
     watch(toggle);
     const expanded = toggle?.getAttribute("aria-expanded") === "true";
     if (!header || !expanded) {
-      if (element.isConnected) element.remove();
+      // Keep the query, but don't retain a whole detached sidebar through
+      // the input's parent when T3 replaces or closes its list.
+      element.remove();
       if ((header && !expanded) || !enabled) {
         if (query) clear();
       }

@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { STORAGE_KEYS, T3PLUS } from "../src/config.js";
 import { createSettingsNavItem } from "../src/settingsSection.js";
+import { HOME_CARDS } from "../src/homeWidgets.js";
+import { parseHomeFeedText } from "../src/homeData.js";
 import { createApp, createDom, createFakeChromeStorage, settle, T3_APPEARANCE_HTML } from "./helpers.js";
 
 // T3's Settings sidebar, as on app.t3.codes (ui/sidebar.tsx menu items).
@@ -21,6 +23,39 @@ const SETTINGS_HTML = `
 
 const click = (dom, el) => el.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
 const navButton = (doc) => doc.querySelector("[data-t3plus-settings-nav]");
+
+test("Widgets: all nine switches persist independently, including a provider that has no data yet", async () => {
+  const storage = createFakeChromeStorage();
+  const feed = parseHomeFeedText('{"version":1}');
+  const open = async () => {
+    const dom = createDom("/settings/appearance", SETTINGS_HTML);
+    const { app } = createApp(dom, storage, { homeFeed: { readCache: async () => feed, load: async () => feed } });
+    await app.start();
+    click(dom, navButton(dom.window.document));
+    await settle();
+    const panel = app.panel.element;
+    return { app, panel, toggle: (key) => panel.querySelector(`[data-t3plus-home-card="${key}"]`) };
+  };
+  const first = await open();
+  try {
+    assert.equal(first.panel.querySelectorAll('[data-t3plus-home-card][role="switch"]').length, 9);
+    for (const [key] of HOME_CARDS) {
+      const el = first.toggle(key);
+      assert.equal(el.getAttribute("aria-checked"), "true", key);
+      el.click();
+      assert.equal(el.getAttribute("aria-checked"), "false", key);
+    }
+    assert.equal(first.panel.querySelectorAll(".t3plus-hp-tile").length, 0);
+    first.toggle("streak").click();
+    assert.equal(first.panel.querySelector(".t3plus-hp-tile").dataset.t3plusCard, "streak");
+    await first.app.actions.setHomeWidgets(false);
+    await first.app.actions.setHomeWidgets(true);
+  } finally { first.app.stop(); }
+  const second = await open();
+  try {
+    for (const [key] of HOME_CARDS) assert.equal(second.toggle(key).getAttribute("aria-checked"), String(key === "streak"), key);
+  } finally { second.app.stop(); }
+});
 
 test("Settings prepares controls in idle time, then paints the selection before mounting the panel", async () => {
   const dom = createDom("/settings/general", SETTINGS_HTML);

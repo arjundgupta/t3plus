@@ -75,7 +75,8 @@ export const STATUS_GROUPS = Object.freeze([
   Object.freeze({ id: "done", label: "Done", statuses: ["done"] }),
   Object.freeze({ id: "idle", label: "Idle", statuses: ["idle"] }),
 ]);
-const GROUP_OF = new Map(STATUS_GROUPS.flatMap((g) => g.statuses.map((s) => [s, g.id])));
+const GROUP_INDEX = new Map(STATUS_GROUPS.flatMap((g, i) => g.statuses.map((s) => [s, i])));
+const STATUS_RANK = new Map(STATUSES.map((s, i) => [s, i]));
 /**
  * Bot colors when bots wear their status (Status colors), by the face's row status
  * (bots.js parseRowStatus): a traffic light. Orange wants you, red went wrong, amber
@@ -119,16 +120,23 @@ export const isRowStatusWord = (word) => STATUS_BY_WORD.has(word);
  */
 export function rowStatusWord(ariaLabel, title) {
   if (typeof ariaLabel !== "string" || typeof title !== "string" || !ariaLabel.startsWith(`${title}, `)) return "";
-  const [word, ...after] = ariaLabel.slice(title.length + 2).split(", ");
-  return isRowStatusWord(word) && (!NEWER_WORDS.has(word) || (after.length > 0 && newerWordsShown())) ? word : "";
+  const start = title.length + 2;
+  const next = ariaLabel.indexOf(", ", start);
+  const word = ariaLabel.slice(start, next < 0 ? undefined : next);
+  return isRowStatusWord(word) && (!NEWER_WORDS.has(word) || (next >= 0 && newerWordsShown())) ? word : "";
 }
 
 /** The status a T3 row's label shows, "idle" for none (and for "Pending", which says none). */
 export const rowStatus = (ariaLabel, title) => STATUS_BY_WORD.get(rowStatusWord(ariaLabel, title)) ?? "idle";
 
-// A row's status icon, read once for each label the row has: T3 relabels a row whenever its
-// status changes, and every check reads every row.
+// Reuse a row's icon between checks until the label or the row itself changes.
 const iconRead = new WeakMap(); // row -> { label, status, project (the name it shows, once read) }
+
+// A translated label and the corresponding icon can arrive in separate DOM
+// updates. Drop only the changed row, including its cached project name.
+export function forgetRowStatus(row) {
+  iconRead.delete(row);
+}
 
 /**
  * The status a row's icon shows (the same in every language), null when it shows none, or
@@ -329,14 +337,18 @@ function folderFor(project, folderTitles, byLower) {
  * (empty groups left out). scan: sidebar.js scanSidebar; feed: parseThreadsFeedText (or
  * null); folderTitles: Map folder key -> its name; include(folderKey or null, fromList): whether
  * a thread of that folder belongs in the view (the open profile's); fromList: T3's list shows it.
+ * needsOnly: Home needs just the first group, still with all of its rows for the count.
  */
-export function buildStatusModel({ scan, feed = null, folderTitles = new Map(), include = () => true }) {
+export function buildStatusModel({ scan, feed = null, folderTitles = new Map(), include = () => true, needsOnly = false }) {
   const rows = new Map();
   if (feed) {
     // Each folder key by its lowercase (the first of several that differ only in case).
     const byLower = new Map();
-    for (const key of folderTitles.keys()) if (!byLower.has(key.toLowerCase())) byLower.set(key.toLowerCase(), key);
-    const projectFolders = new Map(); // project id -> folder key, once per project
+    for (const key of folderTitles.keys()) {
+      const lower = key.toLowerCase();
+      if (!byLower.has(lower)) byLower.set(lower, key);
+    }
+    const projectFolders = new Map(); // folder key and title resolved once per project
     // The threads listed (T3's rows, its shelves' too, and the feed's): a copy a moved thread
     // left is left out where the thread it continues as is one of them, as T3 leaves it out.
     let listed = null;
@@ -345,10 +357,14 @@ export function buildStatusModel({ scan, feed = null, folderTitles = new Map(), 
         listed ??= new Set([...feed.threads.map((f) => f.key), ...(scan?.threads ?? []).map((s) => s.key)]);
         if (listed.has(t.continuesAs)) continue;
       }
-      const project = t.project ? feed.projects.get(t.project) : null;
-      if (t.project && !projectFolders.has(t.project)) projectFolders.set(t.project, folderFor(project, folderTitles, byLower));
-      const folderKey = t.project ? projectFolders.get(t.project) : null;
-      rows.set(t.key, { key: t.key, title: t.title, status: t.status, at: t.at, folderKey, project: (folderKey && folderTitles.get(folderKey)) || project?.title || "", current: false, fromList: false });
+      let folder = t.project && projectFolders.get(t.project);
+      if (t.project && !folder) {
+        const project = feed.projects.get(t.project);
+        const key = folderFor(project, folderTitles, byLower);
+        folder = { key, title: (key && folderTitles.get(key)) || project?.title || "" };
+        projectFolders.set(t.project, folder);
+      }
+      rows.set(t.key, { key: t.key, title: t.title, status: t.status, at: t.at, folderKey: folder?.key ?? null, project: folder?.title ?? "", current: false, fromList: false });
     }
   }
   // T3's own rows over the feed's: what its list shows now is the latest.
@@ -378,17 +394,17 @@ export function buildStatusModel({ scan, feed = null, folderTitles = new Map(), 
       fromList: true,
     });
   }
-  const groups = STATUS_GROUPS.map((g) => ({ id: g.id, label: g.label, rows: [] }));
-  const byId = new Map(groups.map((g) => [g.id, g]));
+  // Filter only after the list overrides the feed. A working thread in the
+  // feed may already be asking for approval on the sidebar.
+  const groups = (needsOnly ? STATUS_GROUPS.slice(0, 1) : STATUS_GROUPS).map((g) => ({ id: g.id, label: g.label, rows: [] }));
   for (const row of rows.values()) {
-    if (!include(row.folderKey, row.fromList)) continue;
-    byId.get(GROUP_OF.get(row.status) ?? "idle").rows.push(row);
+    const group = groups[GROUP_INDEX.get(row.status) ?? STATUS_GROUPS.length - 1];
+    if (group && include(row.folderKey, row.fromList)) group.rows.push(row);
   }
-  const rank = new Map(STATUSES.map((s, i) => [s, i]));
   for (const g of groups) {
     // Most urgent kind first, then the most recent (rows T3 shows but the feed does
     // not have yet are new: first).
-    g.rows.sort((a, b) => rank.get(a.status) - rank.get(b.status) || (b.at ?? Infinity) - (a.at ?? Infinity) || a.title.localeCompare(b.title));
+    g.rows.sort((a, b) => (a.status === b.status ? 0 : STATUS_RANK.get(a.status) - STATUS_RANK.get(b.status)) || (b.at ?? Infinity) - (a.at ?? Infinity) || a.title.localeCompare(b.title));
   }
   return groups.filter((g) => g.rows.length > 0);
 }
@@ -429,7 +445,16 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
   empty.className = "t3plus-status-empty";
   empty.textContent = "No threads here yet.";
   const sections = new Map(); // group id -> { section, header, count, list, collapsed }
-  const rowsByKey = new Map(); // thread key -> { li, button, face, title, project, meta, sig }
+  const rowsByKey = new Map();
+  // The view owns all its buttons. Keep the order as we render it so each
+  // focus change touches just the old and new tab stop.
+  const buttons = [];
+  const positions = new WeakMap();
+  let tabStop = null;
+  function noteButton(button) {
+    positions.set(button, buttons.length);
+    buttons.push(button);
+  }
 
   function sectionFor(group) {
     let s = sections.get(group.id);
@@ -439,6 +464,7 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
     section.dataset.group = group.id;
     const header = doc.createElement("button");
     header.type = "button";
+    header.tabIndex = -1;
     header.className = "t3plus-status-head";
     header.innerHTML = CHEVRON;
     const label = doc.createElement("span");
@@ -465,6 +491,7 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
     li.className = "t3plus-status-item";
     const button = doc.createElement("button");
     button.type = "button";
+    button.tabIndex = -1;
     button.className = "t3plus-status-row";
     button.setAttribute(T3PLUS.statusThreadAttr, key);
     const face = doc.createElement("span");
@@ -481,7 +508,7 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
     meta.className = "t3plus-status-meta";
     button.append(face, text, meta);
     li.append(button);
-    r = { li, button, face, title, project, meta, sig: "" };
+    r = { li, button, face, title, project, meta };
     rowsByKey.set(key, r);
     return r;
   }
@@ -492,14 +519,13 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
 
   // Rows are buttons; the arrow keys move between them (one Tab stop for the view).
   root.addEventListener("keydown", (event) => {
-    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-    const all = [...root.querySelectorAll(".t3plus-status-head, .t3plus-status-list:not([hidden]) .t3plus-status-row")];
-    const at = all.indexOf(doc.activeElement);
-    if (at < 0) return;
+    const at = positions.get(doc.activeElement);
+    if (at === undefined || buttons[at] !== doc.activeElement) return;
     let next = null;
-    if (step) next = all[Math.max(0, Math.min(all.length - 1, at + step))];
-    else if (event.key === "Home") next = all[0];
-    else if (event.key === "End") next = all.at(-1);
+    if (event.key === "ArrowUp") next = buttons[Math.max(0, at - 1)];
+    else if (event.key === "ArrowDown") next = buttons[Math.min(buttons.length - 1, at + 1)];
+    else if (event.key === "Home") next = buttons[0];
+    else if (event.key === "End") next = buttons.at(-1);
     if (!next) return;
     event.preventDefault();
     event.stopPropagation(); // T3's own sidebar arrow keys are for its rows
@@ -519,9 +545,12 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
     const focused = root.contains(doc.activeElement) ? doc.activeElement : null;
     const shownGroups = new Set(groups.map((g) => g.id));
     const shownRows = new Set();
+    buttons.length = 0;
+    let current = null;
     let previous = null;
     for (const group of groups) {
       const s = sectionFor(group);
+      noteButton(s.header);
       const isCollapsed = Boolean(collapsed[group.id]);
       if (s.collapsed !== isCollapsed) {
         s.collapsed = isCollapsed;
@@ -535,29 +564,52 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
       previous = s;
       // A collapsed group's rows are not drawn (their faces would animate unseen).
       if (isCollapsed) {
-        for (const li of [...s.list.children]) li.remove();
+        if (s.list.firstChild) s.list.replaceChildren();
         continue;
       }
       let cursor = s.list.firstChild;
+      let staying = null;
       for (const row of group.rows) {
         shownRows.add(row.key);
         const r = rowFor(row.key);
+        noteButton(r.button);
+        if (row.current) current ??= r.button;
         const status = word(row);
         const metaText = status || ago(row.at, now);
-        const sig = `${row.title}\u0000${row.project}\u0000${row.status}\u0000${metaText}\u0000${row.current}`;
-        if (sig !== r.sig) {
-          r.sig = sig;
+        const metaStatus = status ? row.status : "";
+        if (r.titleText !== row.title || r.projectText !== row.project || r.status !== row.status) {
+          r.titleText = row.title;
+          r.projectText = row.project;
+          r.status = row.status;
           setText(r.title, row.title || "Untitled");
           setText(r.project, row.project);
-          r.project.hidden = !row.project;
-          setText(r.meta, metaText);
-          r.meta.dataset.status = status ? row.status : "";
-          r.button.dataset.status = row.status;
-          if (row.current) r.button.setAttribute("aria-current", "page");
-          else r.button.removeAttribute("aria-current");
+          if (r.project.hidden !== !row.project) r.project.hidden = !row.project;
+          if (r.button.dataset.status !== row.status) r.button.dataset.status = row.status;
           r.button.setAttribute("aria-label", [row.title || "Untitled", STATUS_WORDS[row.status], row.project].filter(Boolean).join(", "));
         }
+        if (r.metaText !== metaText) {
+          r.metaText = metaText;
+          setText(r.meta, metaText);
+        }
+        if (r.metaStatus !== metaStatus) {
+          r.metaStatus = metaStatus;
+          r.meta.dataset.status = metaStatus;
+        }
+        if (r.current !== row.current) {
+          r.current = row.current;
+          if (row.current) r.button.setAttribute("aria-current", "page");
+          else r.button.removeAttribute("aria-current");
+        }
         avatar?.(r.face, row);
+        // Skip departing rows instead of moving every later sibling ahead
+        // of them. They move to their new group or are removed below.
+        if (cursor && r.li !== cursor) {
+          staying ??= new Set(group.rows.map((item) => item.key));
+          while (cursor && !staying.has(cursor.firstChild?.getAttribute(T3PLUS.statusThreadAttr))) cursor = cursor.nextSibling;
+          // One row was pushed down in this same group. Its new position
+          // will be handled when we reach that row.
+          if (cursor?.nextSibling === r.li) cursor = r.li;
+        }
         if (r.li !== cursor) s.list.insertBefore(r.li, cursor);
         else cursor = cursor.nextSibling;
       }
@@ -574,20 +626,18 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
       r.li.remove();
       rowsByKey.delete(key);
     }
-    empty.hidden = groups.length > 0;
+    if (empty.hidden !== (groups.length > 0)) empty.hidden = groups.length > 0;
     if (!groups.length && empty.parentNode !== root) root.append(empty);
     if (focused && focused.isConnected && doc.activeElement !== focused) focused.focus({ preventScroll: true });
-    setTabStop(root.contains(doc.activeElement) ? doc.activeElement : null);
+    setTabStop(root.contains(doc.activeElement) ? doc.activeElement : current ?? buttons[0] ?? null);
   }
   // One Tab stop: where the focus is (the arrow keys move it), else the open thread's row,
   // else the first one there is.
-  function setTabStop(at) {
-    const all = [...root.querySelectorAll(".t3plus-status-head, .t3plus-status-row")];
-    const stop = at ?? root.querySelector('.t3plus-status-row[aria-current="page"]') ?? all[0] ?? null;
-    for (const el of all) {
-      const tab = el === stop ? 0 : -1;
-      if (el.tabIndex !== tab) el.tabIndex = tab;
-    }
+  function setTabStop(stop) {
+    if (tabStop === stop) return;
+    if (tabStop) tabStop.tabIndex = -1;
+    tabStop = stop;
+    if (tabStop) tabStop.tabIndex = 0;
   }
   root.addEventListener("focusin", (event) => {
     if (event.target.matches?.(".t3plus-status-head, .t3plus-status-row")) setTabStop(event.target);
@@ -598,6 +648,8 @@ export function createStatusView(doc, { onOpen, onCollapse, avatar }) {
     update,
     destroy() {
       root.remove();
+      buttons.length = 0;
+      tabStop = null;
       rowsByKey.clear();
       sections.clear();
     },

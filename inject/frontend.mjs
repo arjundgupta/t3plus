@@ -117,14 +117,17 @@ function writeBuild({ bundle, boot, to }) {
  * `bootTemplate` and `hooks` stand in for the files (tests). Returns { swapped, stamp }.
  */
 export function buildFrontend({ bundle, home, service, bootTemplate, hooks }) {
+  const dir = join(home, "frontend");
+  const next = join(home, "frontend.next");
+  const old = join(home, "frontend.old");
+  // Recover a previous swap interrupted between the two renames, even
+  // while T3's updater is still writing the new app archive.
+  if (!existsSync(dir) && builtStamp(old)) renameSync(old, dir);
   const boot = bootScript(service, { template: bootTemplate, hooks });
   const stamp = stampFor({ bundle, boot });
-  const dir = join(home, "frontend");
   const built = builtStamp(dir);
   if (built && keyOf(built) === keyOf(stamp)) return { swapped: false, stamp: built };
 
-  const next = join(home, "frontend.next");
-  const old = join(home, "frontend.old");
   rmSync(next, { recursive: true, force: true });
   try {
     stamp.menu = writeBuild({ bundle, boot, to: next });
@@ -134,8 +137,15 @@ export function buildFrontend({ bundle, home, service, bootTemplate, hooks }) {
     throw e;
   }
   rmSync(old, { recursive: true, force: true });
-  if (existsSync(dir)) renameSync(dir, old);
-  renameSync(next, dir);
+  const replace = existsSync(dir);
+  if (replace) renameSync(dir, old);
+  try {
+    renameSync(next, dir);
+  } catch (e) {
+    if (replace && !existsSync(dir)) renameSync(old, dir);
+    rmSync(next, { recursive: true, force: true });
+    throw e;
+  }
   rmSync(old, { recursive: true, force: true });
   return { swapped: true, stamp };
 }
@@ -162,8 +172,10 @@ export function refreshBoot({ home, service, bootTemplate, hooks }) {
     writeFileSync(tmp, text, { mode });
     renameSync(tmp, join(dir, name));
   };
-  put(STAMP, `${JSON.stringify({ ...built, bootHash }, null, 1)}\n`, 0o644);
+  // Commit the stamp last. A failed page write must be retried on the
+  // next check so the window can connect to the new service address.
   put("index.html", html.slice(0, from) + bootElement(boot) + html.slice(to + "</script>".length), 0o600);
+  put(STAMP, `${JSON.stringify({ ...built, bootHash }, null, 1)}\n`, 0o644);
   return true;
 }
 

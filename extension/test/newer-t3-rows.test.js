@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classifyBots, decorateBotBreadcrumb, decorateBotRows, noteBotRowChanges, parseRowProject, parseRowStatus } from "../src/bots.js";
 import { DEFAULT_BOT_MARKER, STORAGE_KEYS, T3_SELECTORS, T3PLUS } from "../src/config.js";
+import { createDemoMode } from "../src/demoMode.js";
 import { findSidebarInner, readRowTitle, scanSidebar } from "../src/sidebar.js";
 import { buildStatusModel, createViewStore, isRowStatusWord, parseThreadsFeedText, readRowStatus, rowStatus, rowStatusWord } from "../src/statusView.js";
 import { createApp, createDom, createFakeChromeStorage, settle } from "./helpers.js";
@@ -131,7 +132,7 @@ test("a row in another language: its status icon says what its word does not, th
   assert.equal(readRowStatus(english.threads[0]), "done");
 });
 
-test("a row in another language is read once per label: its icon is looked up again only when T3 relabels the row", () => {
+test("a row in another language reuses its status until T3 relabels it or updates the icon", () => {
   const dom = sidebar([cardRow({ key: "env1:c1", title: "Cache", word: "Arbeitet", slot: STATUS_HTML.working })]);
   const scan = scanOf(dom);
   const thread = scan.threads[0];
@@ -148,6 +149,16 @@ test("a row in another language is read once per label: its icon is looked up ag
   thread.row.querySelector(".group\\/sidebar-status-slot > span").innerHTML = STATUS_HTML.done;
   assert.equal(readRowStatus({ ...thread, ariaLabel: "Cache, Fertig, acme" }), "done");
   assert.equal(queries, 2);
+  // The label can arrive before the icon. Its late replacement must not
+  // leave the old status cached until the next run.
+  const slot = thread.row.querySelector(".group\\/sidebar-status-slot > span");
+  const next = { ...thread, ariaLabel: "Cache, Eingabe, acme" };
+  assert.equal(readRowStatus(next), "done");
+  slot.innerHTML = STATUS_HTML.input;
+  noteBotRowChanges([{ target: slot, type: "childList" }]);
+  assert.equal(readRowStatus(next), "input");
+  assert.equal(readRowStatus(next), "input");
+  assert.equal(queries, 4);
 });
 
 test("Pending keeps the feed's status, else the one the row showed before it", () => {
@@ -309,6 +320,58 @@ test("a title T3 is writing anew: the title span itself, its own text, not the s
   assert.deepEqual(readRowTitle(doc.getElementById("r1"), realText), { title: "Real title", titleEl: doc.getElementById("t1") });
   // A span with a visible element in it is no title span.
   assert.notEqual(readRowTitle(doc.getElementById("r3")).titleEl, doc.getElementById("t3"));
+});
+
+// T3 0.1.17+ cards: the project's name ([dir], small) on the top line, the title ([dir]) under it.
+test("a card with its project's name above the title: the title is the [dir] span the label starts with", () => {
+  const dom = createDom("/", `<div id="r1" role="button" aria-label="Release prep, No project"><div><span id="p1" class="text-xs" dir="ltr">No project</span><span>1d</span></div><div><span id="t1" class="text-sm" dir="ltr">Release prep</span><span dir="ltr">laptop</span></div></div>
+    <div id="r2" role="button" aria-label="Fix login, Working, acme"><span id="p2" dir="ltr">acme</span><span id="t2" dir="ltr">Fix login</span></div>
+    <div id="r3" role="button" aria-label="acme, launch plan, Working, acme"><span dir="ltr">acme</span><span id="t3" dir="ltr">acme, launch plan</span></div>`);
+  const doc = dom.window.document;
+  assert.deepEqual(readRowTitle(doc.getElementById("r1")), { title: "Release prep", titleEl: doc.getElementById("t1") });
+  assert.deepEqual(readRowTitle(doc.getElementById("r2")), { title: "Fix login", titleEl: doc.getElementById("t2") });
+  assert.deepEqual(readRowTitle(doc.getElementById("r3")), { title: "acme, launch plan", titleEl: doc.getElementById("t3") });
+});
+
+test("a project's name matching the title or its first part is never the bot's title element", () => {
+  for (const [project, title] of [["Release", "Release"], ["2026", "2026, 🌊"]]) {
+    const { document } = sidebar([cardRow({ key: "env1:r", title, project })
+      .replace('text-secondary-label text-xs">', 'text-secondary-label text-xs" dir="ltr">')
+      .replace('dir="ltr">2026, 🌊', '>2026, 🌊')]).window;
+    const row = document.querySelector("[data-sidebar-row]");
+    assert.deepEqual(readRowTitle(row), { title, titleEl: row.querySelector(".text-sm") });
+  }
+});
+
+test("screenshot mode masks the actual title and project on cards with a direction on both", () => {
+  const { document } = sidebar([cardRow({ key: "env1:r", title: "Private launch", project: "Private roadmap" })
+    .replace('text-secondary-label text-xs">', 'text-secondary-label text-xs" dir="ltr">')]).window;
+  const row = document.querySelector("[data-sidebar-row]");
+  const mode = createDemoMode(document);
+  for (let i = 0; i < 2; i++) {
+    mode.apply({ sidebarInner: findSidebarInner(document) });
+    assert.equal(row.querySelector(".text-sm").textContent, mode.label("title", "Private launch"));
+    assert.equal(row.querySelector(T3_SELECTORS.rowItemProject).textContent, mode.label("project", "Private roadmap"));
+  }
+  mode.restore();
+  assert.equal(row.querySelector(".text-sm").textContent, "Private launch");
+  assert.equal(row.querySelector(T3_SELECTORS.rowItemProject).textContent, "Private roadmap");
+});
+
+test("a project's direction span does not win over an emoji or numeric title", () => {
+  for (const title of ["2026", "🌊"]) {
+    const { document } = createDom("/", `<div aria-label="${title}, Working, acme"><span dir="ltr">acme</span><span id="title">${title}${shimmer(title)}</span></div>`).window;
+    assert.deepEqual(readRowTitle(document.querySelector("div")), { title, titleEl: document.getElementById("title") });
+  }
+});
+
+test("a letterless title with an accessible copy uses the visible text, and never the copy during rename", () => {
+  const { document } = createDom("/", `<div aria-label="2026, Working, acme"><span class="sr-only">2026</span><span dir="ltr">acme</span><span id="title">2026</span></div>`).window;
+  const row = document.querySelector("div");
+  const titleEl = document.getElementById("title");
+  assert.deepEqual(readRowTitle(row), { title: "2026", titleEl });
+  titleEl.remove();
+  assert.deepEqual(readRowTitle(row), { title: "2026", titleEl: null });
 });
 
 test("a bot whose title T3 is writing anew keeps its message on the title span, not on the copy", () => {

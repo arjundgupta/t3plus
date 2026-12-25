@@ -21,7 +21,7 @@ function workerInternals(home) {
     os: { ...os, homedir: () => home, hostname: () => "test-mac" },
   };
   const require = (name) => modules[name] ?? nodeRequire(name);
-  const source = `${realFs.readFileSync(WORKER, "utf8")}\nreturn { limits, updateHistory };`;
+  const source = `${realFs.readFileSync(WORKER, "utf8")}\nreturn { limits, updateHistory, claudeSessionSeries };`;
   return new Function("require", "module", "exports", "__dirname", "__filename", source)(require, { exports: {} }, {}, dirname(WORKER), WORKER);
 }
 
@@ -45,6 +45,19 @@ test("worker: a Claude account's id stays out of what it keeps: its limit histor
   assert.deepEqual(Object.values(JSON.parse(kept).at(-1).claudeWeekUsed), [40]);
   // The same account, read again: the same key, so its history is one line.
   assert.equal(limits([], [hub]).claude[0].key, account.key);
+});
+
+test("worker: an expired account cannot hide active five-hour history, even across a clock correction", (t) => {
+  const home = realFs.mkdtempSync(join(os.tmpdir(), "t3plus-worker-"));
+  t.after(() => realFs.rmSync(home, { recursive: true, force: true }));
+  const { updateHistory, claudeSessionSeries } = workerInternals(home);
+  const now = Math.floor(Date.now() / 1000);
+  const at = (seconds) => new Date((now + seconds) * 1000).toISOString();
+  const account = (key, seconds) => ({ key, windows: [{ kind: "session", usedPercent: 40, resetsAt: at(seconds) }] });
+  updateHistory(null, [account("a", 7200)], at(3600));
+  const history = updateHistory(null, [account("a", -300), account("b", 1200)], at(0));
+  assert.deepEqual(claudeSessionSeries(history), [[now, 160, 200, now + 1200]]);
+  assert.equal(JSON.parse(realFs.readFileSync(join(home, "state", "limits-history.json"), "utf8"))[0].t, at(0));
 });
 
 test("worker: the limit history keeps one sample per 10 minutes, pool numbers and all, and is not rewritten for a sample it does not keep", (t) => {

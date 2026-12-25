@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { parseBotFeedText, threadSpend } from "../src/botFeed.js";
-import { T3PLUS } from "../src/config.js";
+import { HOME_FEED_POLL_MS, T3PLUS } from "../src/config.js";
 import { CODEX_PLAN_WEIGHTS, createHomeFeed, dailyActivity, dayKey, formatTokens, formatUsd, formatUsdExact, heatmap, parseHomeFeedText, poolModel, poolWeights, tokenDaily, tokenSeries } from "../src/homeData.js";
 import { createTooltip } from "../src/homeTooltip.js";
-import { createHomeView, HEAT_WEEKS } from "../src/homeWidgets.js";
+import { parseThreadsFeedText } from "../src/statusView.js";
+import { createHomeView, HEAT_WEEKS, HOME_CARDS } from "../src/homeWidgets.js";
 import { blocksFor, createApp, createDom, createFakeChromeStorage, createFakeRemote, ruleBody } from "./helpers.js";
 
 const NOW = new Date(2026, 10, 12, 1, 0, 0); // Thu Nov 12 2026, local
@@ -127,7 +128,99 @@ const HERO = `
       </div></div>
     </div></main>`;
 
-test("app: four compact cards mount under the hero composer (and only there) and follow settings", async (t) => {
+test("app: Needs You consumes a newer snapshot delivered during a slow read, once", async (t) => {
+  const dom = createDom("/draft/abc", HERO);
+  let reads = 0, finish;
+  const slow = new Promise((resolve) => { finish = resolve; });
+  const snapshot = (status) => parseThreadsFeedText(JSON.stringify({ version: 1, environmentId: "env1", threads: [{ id: "t2", title: "Review", status }] }));
+  const { app } = createApp(dom, undefined, {
+    homeFeed: { readCache: async () => null, load: async () => null },
+    threadsFeed: { load: async () => ++reads === 1 ? slow : snapshot("failed") },
+  });
+  t.after(() => app.stop());
+  await app.start();
+  app.watcher.flush();
+  assert.equal(reads, 1);
+  app.feedsUpdated(["threads"]);
+  app.feedsUpdated(["threads"]);
+  finish(snapshot("approval"));
+  await new Promise((r) => setTimeout(r, 0));
+  app.watcher.flush();
+  assert.equal(reads, 2);
+  assert.match(dom.window.document.querySelector(".t3plus-w-needs").textContent, /Failed/);
+});
+
+test("app: chart history requests use the existing clock only after visible chat activity", async (t) => {
+  const dom = createDom("/env1/t1", '<div class="messages-timeline-scroll"></div>');
+  const win = dom.window;
+  let tick;
+  const requests = [];
+  win.__t3plusTell = (what, data) => { if (what === "ask" && data.kind === "home") requests.push(data); };
+  const setInterval = win.setInterval.bind(win);
+  win.setInterval = (fn, ms) => {
+    if (ms === HOME_FEED_POLL_MS) tick = fn;
+    return setInterval(fn, ms);
+  };
+  const { app } = createApp(dom, undefined, { homeFeed: { readCache: async () => null, load: async () => null } });
+  t.after(() => app.stop());
+  await app.start();
+  const chat = async () => {
+    win.document.querySelector(".messages-timeline-scroll").append("update");
+    await Promise.resolve();
+  };
+  tick();
+  assert.equal(requests.length, 0);
+  await chat();
+  await chat();
+  Object.defineProperty(win.document, "visibilityState", { configurable: true, value: "hidden" });
+  tick();
+  assert.equal(requests.length, 0);
+  delete win.document.visibilityState;
+  tick();
+  tick();
+  assert.equal(requests.length, 1);
+  await app.actions.setHomeWidgets(false);
+  await chat();
+  tick();
+  assert.equal(requests.length, 1);
+});
+
+test("app: Needs You follows incoming thread updates and stops reading while hidden", async (t) => {
+  const dom = createDom("/draft/abc", HERO);
+  const doc = dom.window.document;
+  let status = "approval";
+  let reads = 0;
+  const feed = parseHomeFeedText(JSON.stringify(FEED));
+  const { app } = createApp(dom, undefined, {
+    homeFeed: { readCache: async () => feed, load: async () => feed },
+    threadsFeed: { load: async () => {
+      reads++;
+      return parseThreadsFeedText(JSON.stringify({ version: 1, environmentId: "env1", threads: [{ id: "t2", title: "Check release", status }] }));
+    } },
+  });
+  t.after(() => app.stop());
+  await app.start();
+  const paint = async () => { await new Promise((r) => setImmediate(r)); app.watcher.flush(); };
+  await paint();
+  const word = () => doc.querySelector(".t3plus-w-needs-word")?.textContent;
+  assert.equal(word(), "Approval");
+  const chart = doc.querySelector(".t3plus-w-usage");
+  status = "failed";
+  app.feedsUpdated(["threads"]);
+  await paint();
+  assert.equal(word(), "Failed");
+  assert.equal(doc.querySelector(".t3plus-w-usage"), chart, "a status change leaves the charts in place");
+  await app.actions.setHomeCard("needsYou", false);
+  await paint();
+  const count = reads;
+  app.feedsUpdated(["threads"]);
+  await paint();
+  assert.equal(reads, count);
+  assert.equal(doc.querySelector(".t3plus-w-needs"), null);
+  assert.ok(doc.querySelector(".t3plus-w-streak"));
+});
+
+test("app: nine compact cards mount under the hero composer (and only there) and follow settings", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: NOW }); // the cards cover the days before today: the fixture's days
   const storage = createFakeChromeStorage();
   const remote = createFakeRemote({ ok: true, status: 200, text: JSON.stringify(FEED) });
@@ -144,8 +237,9 @@ test("app: four compact cards mount under the hero composer (and only there) and
     assert.ok(home, "mounted");
     assert.equal(home.parentElement, doc.querySelector('[data-chat-composer-stack="true"]'), "inside T3's composer stack");
     assert.ok(doc.documentElement.hasAttribute(T3PLUS.homeAttr));
-    assert.deepEqual([...home.querySelectorAll(".t3plus-w-head h3")].map((e) => e.textContent), ["Codex pool", "Claude pool", "Activity", "Usage"]);
-    assert.equal(home.querySelectorAll(".t3plus-w-cell").length, HEAT_WEEKS * 7);
+    assert.deepEqual([...home.querySelectorAll(".t3plus-w-head h3")].map((e) => e.textContent), ["Codex Pool", "Claude Pool", "Claude 5-Hour", "Limit Forecast", "Needs You", "Activity", "Usage", "Streak", "Projects"]);
+    assert.ok(home.querySelector(".t3plus-w-projects").classList.contains("t3plus-w-wide"), "the odd card out spans the last row");
+    assert.equal(home.querySelectorAll(".t3plus-w-activity .t3plus-w-cell").length, HEAT_WEEKS * 7);
     assert.match(home.querySelector(".t3plus-w-codex .t3plus-w-big-num").textContent, /%$/);
     assert.equal(home.querySelector(".t3plus-w-codex .t3plus-w-line-projected"), null, "past usage only: no projection");
     assert.ok(home.querySelector(".t3plus-w-codex .t3plus-w-line"), "the recorded line");
@@ -162,6 +256,25 @@ test("app: four compact cards mount under the hero composer (and only there) and
 });
 
 const DOCKED_OVERLAY = "pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-1.5 sm:pt-2";
+
+test("app: a lone unavailable widget leaves the native layout intact and returns on a new reading", async (t) => {
+  const dom = createDom("/draft/abc", HERO);
+  let feed = parseHomeFeedText(JSON.stringify({ ...FEED, limits: {} }));
+  const { app } = createApp(dom, undefined, { homeFeed: { readCache: async () => feed, load: async () => feed } });
+  t.after(() => { app.stop(); dom.window.close(); });
+  await app.start();
+  for (const [key] of HOME_CARDS) if (key !== "claudeSession") await app.actions.setHomeCard(key, false);
+  app.watcher.flush();
+  const doc = dom.window.document;
+  assert.equal(doc.getElementById(T3PLUS.homeId), null);
+  assert.ok(!doc.documentElement.hasAttribute(T3PLUS.widgetsAttr));
+  feed = parseHomeFeedText(JSON.stringify(FEED));
+  app.feedsUpdated(["home"]);
+  await new Promise((r) => setTimeout(r, 0));
+  app.watcher.flush();
+  assert.equal(doc.getElementById(T3PLUS.homeId).querySelectorAll(".t3plus-w").length, 1);
+  assert.ok(doc.querySelector('[data-t3plus-card="claudeSession"]'));
+});
 
 test("app: no widgets in a normal thread (composer docked at the bottom)", async () => {
   const dom = createDom("/env1/a1", HERO.replace("pointer-events-none absolute inset-0 z-20 flex items-center", DOCKED_OVERLAY));
@@ -483,6 +596,20 @@ test("dollars never read $1000, $100.00 or $10.0k", () => {
   for (const [v, want] of cases) assert.equal(formatUsd(v), want, String(v));
   assert.equal(formatUsdExact(999.994), "$999.99");
   assert.equal(formatUsdExact(999.996), "$1.00k");
+});
+
+test("Home cards release a detached composer and return on remount", async () => {
+  const dom = createDom("/draft/abc", HERO);
+  const doc = dom.window.document;
+  const { app } = createApp(dom, undefined, { homeFeed: { readCache: async () => null, load: async () => null } });
+  await app.start();
+  const cards = doc.getElementById(T3PLUS.homeId);
+  doc.body.replaceChildren();
+  app.watcher.flush();
+  assert.equal(cards.parentNode, null);
+  doc.body.innerHTML = HERO;
+  app.watcher.flush();
+  assert.ok(cards.isConnected);
 });
 
 test("leaving the new-thread page: the hero layout goes in the overlay's class watch, before any check (T3 docked the composer in that commit)", async () => {
