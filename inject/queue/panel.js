@@ -561,6 +561,7 @@
     style.remove();
     dialog.close();
     host.remove();
+    delete window.__t3QueueDispose;
   };
   function threads() {
     const all = new Map();
@@ -1157,6 +1158,7 @@
     el("limit").value = s.limit;
     el("resources").title = el("resources").textContent = resourcesText();
     if (s.settings && !el("policy").contains(root.activeElement)) {
+      el("remote").value = s.remote?.host ?? "";
       for (const id of settingInputs)
         if (s.settings[id] != null) el(id).value = s.settings[id];
       el("adaptive").checked = !!s.settings.adaptive;
@@ -1207,6 +1209,7 @@
   for (const p of PROFILES) el("profile").add(new Option(p, p));
   for (const id of [...settingInputs, "adaptive"])
     el(id).onchange = () => send("settings", { settings: settings() });
+  el("remote").onchange = () => send("remote", { host: el("remote").value.trim() });
   function expand(section) {
     el("policy").hidden = section !== "policy";
     el("compose").hidden = section !== "compose";

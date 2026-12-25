@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { call } from "./rpc.mjs";
 
@@ -21,6 +21,30 @@ const firstRetryMs = 6000;
 const longestRetryMs = 300000;
 const busyCheckMs = 15000;
 const idleCheckMs = 60000;
+const sshOptions = [
+  "BatchMode=yes",
+  "ConnectTimeout=10",
+  "ControlMaster=no",
+  "ControlPath=none",
+  "ServerAliveInterval=15",
+].flatMap((option) => ["-o", option]);
+const worker = (mode) => ".t3plus/inject/queue/t3q --worker " + mode;
+
+export async function pair(host, ownId) {
+  if (!/^\w[\w.@:%-]*$/.test(host)) throw Error("Name the other Mac as you would for ssh");
+  let found;
+  try {
+    const { stdout } = await run("ssh", [...sshOptions, host, worker("--describe")], { timeout: 30000 });
+    found = JSON.parse(stdout.trim().split("\n").at(-1));
+  } catch {
+    throw Error(`No t3+ found on ${host}. Set up t3+ there, and SSH to it that needs no password.`);
+  }
+  const { id, name, socket } = found;
+  if (![id, name, socket].every((value) => typeof value === "string" && value)) throw Error("Update t3+ on " + host);
+  if (id === ownId) throw Error(host + " is this Mac");
+  const command = ["ssh", ...sshOptions, "-o", "ExitOnForwardFailure=yes", "-L", "{socket}:" + socket, host, worker("--attached")];
+  return { id, name, host, command };
+}
 
 export async function descriptor(j) {
   const root = j.cwd || j.workspace;
@@ -36,22 +60,22 @@ export async function descriptor(j) {
 
 function readConfig(dir) {
   try {
-    const { id, name, command } = JSON.parse(readFileSync(dir + "/peer.json", "utf8"));
+    const { id, name, host, command } = JSON.parse(readFileSync(dir + "/peer.json", "utf8"));
     if (typeof id === "string" && Array.isArray(command) && command.length)
-      return { id, name: name || "Remote Mac", command };
+      return { id, name: name || "Remote Mac", host, command };
   } catch {}
   return null;
 }
 
 export function connectPeer(dir, enabled, onChange = () => {}) {
   const file = dir + "/peer.sock";
-  const config = enabled ? readConfig(dir) : null;
-  const name = config?.name ?? "Remote Mac";
+  let config = enabled ? readConfig(dir) : null;
+  const unavailable = (why) => ({ online: false, reason: (config?.name ?? "Remote Mac") + " " + why });
   let child;
   let busy = false;
   let nextCheck = 0;
   let retryMs = firstRetryMs;
-  let health = { online: false, reason: name + " not connected" };
+  let health = unavailable("not connected");
   function request(op, j, files) {
     const fields = op === "start" || op === "thread" ? launchFields : jobFields;
     const job = j && Object.fromEntries(fields.map((k) => [k, j[k]]));
@@ -61,10 +85,12 @@ export function connectPeer(dir, enabled, onChange = () => {}) {
     if (child) return;
     if (existsSync(file)) unlinkSync(file);
     const [program, ...args] = config.command.map((part) => part.replace("{socket}", file));
-    child = spawn(program, args, { stdio: "ignore" });
-    child.on("error", () => {});
-    child.on("close", () => {
-      child = null;
+    const started = spawn(program, args, { stdio: ["pipe", "ignore", "ignore"] });
+    child = started;
+    started.stdin.on("error", () => {});
+    started.on("error", () => {});
+    started.on("close", () => {
+      if (child === started) child = null;
     });
   }
   async function refresh(working) {
@@ -80,7 +106,7 @@ export function connectPeer(dir, enabled, onChange = () => {}) {
       nextCheck = Date.now() + (working ? busyCheckMs : idleCheckMs);
     } catch {
       if (child && existsSync(file)) child.kill();
-      health = { online: false, reason: name + " offline" };
+      health = unavailable("offline");
       nextCheck = Date.now() + retryMs;
       retryMs = Math.min(retryMs * 2, longestRetryMs);
     } finally {
@@ -89,7 +115,20 @@ export function connectPeer(dir, enabled, onChange = () => {}) {
     }
   }
   return {
-    config,
+    get config() {
+      return config;
+    },
+    use(next) {
+      const path = dir + "/peer.json";
+      if (next) writeFileSync(path, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+      else rmSync(path, { force: true });
+      child?.kill();
+      child = null;
+      config = next;
+      health = unavailable("not connected");
+      nextCheck = 0;
+      retryMs = firstRetryMs;
+    },
     request,
     refresh,
     retryNow() {

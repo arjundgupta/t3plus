@@ -326,6 +326,11 @@
     overflow-wrap: anywhere;
     white-space: pre-line;
   }
+  code {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    user-select: text;
+  }
   .facts dd.path {
     font-family: ui-monospace, monospace;
     font-size: 11px;
@@ -402,6 +407,11 @@
       ><input id="batteryFloor" type="number" min="0" max="100" step="5"
     /></label>
     <label class="check"><input id="adaptive" type="checkbox" />Adaptive</label>
+    <label
+      ><span>Second Mac (SSH host)</span
+      ><input id="remote" type="text" placeholder="name.local" spellcheck="false" autocapitalize="off"
+        title="Needs t3+ on that Mac and SSH to it without a password"
+    /></label>
   <small id="totals" style="grid-column:1/-1"></small></section>
   <section hidden id="compose">
     <select id="project" aria-label="Project"></select>
@@ -412,7 +422,7 @@
     ></textarea>
     <small id="model"></small>
     <div id="composeOptions"></div>
-    <small>Long-running processes are added from the CLI.</small>
+    <small>To queue a command instead, run <code>~/.t3plus/inject/queue/t3q</code> in Terminal, or have an agent run it.</small>
     <div class="flex">
       <label><input id="ac" type="checkbox" checked />Plugged in only</label>
       <div class="spacer"></div>

@@ -49,6 +49,18 @@
       case "environment":
         if (now) now.environment = message.env;
         break;
+      case "jobQueueSwitch":
+        if (now) now.jobQueue = message.status;
+        if (message.panel) {
+          const script = document.createElement("script");
+          script.textContent = message.panel;
+          document.head.append(script);
+          script.remove();
+        } else if (!message.status.on) {
+          try { window.__t3QueueDispose?.(); } catch {}
+        }
+        try { window.__t3plusApp?.jobQueueChanged?.(); } catch {}
+        break;
       case "settledSearch":
         try { window.__t3plusApp?.settledResults?.(message); } catch {}
         break;

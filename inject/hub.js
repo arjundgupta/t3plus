@@ -36,8 +36,6 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   const read = (f) => { try { return fs.readFileSync(path.join(home, f), "utf8"); } catch { return null; } };
   const mtime = (f) => { try { return fs.statSync(path.join(home, f)).mtimeMs; } catch { return 0; } };
   const undo = [];
-  const jobQueue = queue.attach(home, pages);
-  if (jobQueue) undo.push(jobQueue.dispose);
   let disposed = false;
   let VERSION = "0.0.0";
   try { VERSION = JSON.parse(read("extension/package.json") || "{}").version || VERSION; } catch {}
@@ -57,6 +55,8 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   const feeds = () => ({ home: read(FEEDS.home.file), bots: read(FEEDS.bots.file), threads: read(FEEDS.threads.file) });
   const data = createFeeds({ home, log });
   undo.push(() => data.dispose());
+  const jobQueue = queue.attach(home, pages, data.config);
+  if (jobQueue) undo.push(jobQueue.dispose);
   let botIds = [];
   const pushed = new Map(); // `${page id}:${kind}` -> mtime handed to that page
   const running = new Set();
@@ -153,6 +153,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
     try { note = JSON.parse(text.slice(8)); } catch { return; }
     if (!note || typeof note !== "object") return;
     if (note.what === "jobQueue") jobQueue?.receive(page, note.command);
+    else if (note.what === "jobQueueSwitch") jobQueue?.turn(note.on === true);
     else if (note.what === "ask") onAsk(page, note.kind, note.hidden === true);
     else if (note.what === "bots") onBotKeys(page, note.keys, note.refresh === true);
     else if (note.what === "health") onHealth(note.problems);
@@ -393,7 +394,7 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
       try { t3 = t3Version() || null; } catch {}
       // t3Version: T3's own version ("0.1.15-nightly.20261206.5838"), for page code that follows
       // what a T3 build does (its key rules); "unknown" when the loader could not tell.
-      const boot = { version: VERSION, t3Version: t3, sampleUrl: dataUrl(read("dist/sample-spectrum.svg") || ""), sampleLightUrl: dataUrl(read("dist/sample-spectrum-light.svg") || ""), feeds: feeds(), environment, update: releaseForPage(), keybindings: threadKeybindings() };
+      const boot = { version: VERSION, t3Version: t3, sampleUrl: dataUrl(read("dist/sample-spectrum.svg") || ""), sampleLightUrl: dataUrl(read("dist/sample-spectrum-light.svg") || ""), feeds: feeds(), environment, update: releaseForPage(), keybindings: threadKeybindings(), jobQueue: jobQueue?.status() ?? null };
       return { boot, feedTimes };
     },
     /** The page now holds the feeds `boot()` read, as of these times. */

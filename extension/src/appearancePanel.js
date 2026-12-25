@@ -70,7 +70,7 @@ export function ensurePanelMounted(container, panel) {
  *   scope: { edit, name, live, profiles, devices, own, elsewhere },
  * }
  */
-export function createAppearancePanel(doc, actions, { desktop = false, version = null } = {}) {
+export function createAppearancePanel(doc, actions, { desktop = false, version = null, jobQueue = false } = {}) {
   // The desktop build keeps everything in T3's own storage on this computer, not a browser's.
   const where = desktop ? "on this computer" : "in this browser";
   const h = createBuilder(doc);
@@ -650,6 +650,8 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
   const statusColorsToggle = switchButton("Status colors", (on) => actions.setSidebarFeature("statusColors", on));
   const statusBadgesToggle = switchButton("Status badges", (on) => actions.setSidebarFeature("statusBadges", on));
   const settledSearchToggle = switchButton("Settled search", (on) => actions.setSidebarFeature("settledSearch", on));
+  const jobQueueToggle = switchButton("Job queue", (on) => actions.setJobQueue(on));
+  const jobQueueNote = h("p", { class: "t3plus-row-desc", role: "status", "aria-live": "polite", hidden: "" });
   const statusColorsSample = createStatusColorsSample(h);
   const badgeSample = createBadgeSample(h);
   const subagentSample = createSubagentSample(h);
@@ -676,6 +678,7 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     }),
     row({ title: "Usage widgets", description: "Usage and limits under the new-thread composer.", control: homeToggle, paths: ["home.widgets"] }),
     ...(desktop ? [row({ title: "Settled search", description: "Search every settled thread, by title, project or what was said, from under Settled in the sidebar.", control: settledSearchToggle, paths: ["sidebar.settledSearch"] })] : []),
+    ...(jobQueue ? [row({ title: "Job queue", description: "Runs threads in turn, holds the ones you choose until this Mac is plugged in, and picks them up after sleep. Open it from the sidebar or a thread's right-click menu. For this Mac, in every profile.", control: jobQueueToggle, extra: jobQueueNote })] : []),
   ]);
 
   // ---------- Changelog ----------
@@ -1462,6 +1465,13 @@ export function createAppearancePanel(doc, actions, { desktop = false, version =
     drawStyleFaces();
     setAttr(homeToggle, "aria-checked", String(drawn.home.widgets));
     setAttr(settledSearchToggle, "aria-checked", String(drawn.sidebar.settledSearch));
+    if (state.jobQueue) {
+      const { on, switching, problem } = state.jobQueue;
+      setAttr(jobQueueToggle, "aria-checked", String(on));
+      jobQueueToggle.disabled = switching;
+      setText(jobQueueNote, switching ? "One moment. The first time takes a few seconds." : problem);
+      setHidden(jobQueueNote, !switching && !problem);
+    }
     setAttr(statusColorsToggle, "aria-checked", String(settings.sidebar.statusColors));
     setAttr(statusBadgesToggle, "aria-checked", String(settings.sidebar.statusBadges));
     statusColorsSample.update(settings.sidebar.statusColors);

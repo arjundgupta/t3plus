@@ -153,6 +153,7 @@ test("parity: through either loader t3+ gets the same boot object, draws the sam
     environment: { id: "env-test", label: "Test Mac", machine: "arm64" },
     update: { latest: "9.9.9", url: null },
     keybindings: [{ key: "mod+shift+]", command: "thread.next" }],
+    jobQueue: process.platform === "darwin" ? { on: false, switching: false, problem: "" } : null,
   });
   assert.equal(page.chrome.runtime.getManifest().version, "9.9.9");
 

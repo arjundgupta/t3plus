@@ -1,14 +1,15 @@
-#!/usr/bin/env node
+import { cli, home } from "./home.mjs";
 import { call } from "./rpc.mjs";
 import fs from "node:fs";
 import path from "node:path";
 const [command, ...args] = process.argv.slice(2);
-const help = `t3q status [ID] | jobs | stats | logs ID | cancel ID | retry ID | migrate ID
-t3q run [--title NAME] [--cwd DIR] [--owner THREAD] [--ac] [--host local|remote|auto] [--after ID,ID] [--workload auto|interactive|browser|build|ml|render|monitor|apple] [--priority 0..10] [--deadline ISO] [--minutes N] [--exclusive] [--read-only] [--sync FILE,FILE] [--checkpoint FILE --migration] [--key KEY] -- executable args...
-t3q register --pid PID | --remote-id ID [--owner THREAD]
-t3q progress ID --percent N [--eta ISO] [--output PATH] | finish ID --code N
-t3q configure ID [options] | settings [--profile NAME] [--slots N] [--browsers N] [--cpu-limit N] [--battery-floor N]
-t3q graph FILE.json | wait ID
+const help = `${cli} status [ID] | jobs | stats | logs ID | cancel ID | retry ID | migrate ID
+${cli} run [--title NAME] [--cwd DIR] [--owner THREAD] [--ac] [--host local|remote|auto] [--after ID,ID] [--workload auto|interactive|browser|build|ml|render|monitor|apple] [--priority 0..10] [--deadline ISO] [--minutes N] [--exclusive] [--read-only] [--sync FILE,FILE] [--checkpoint FILE --migration] [--key KEY] -- executable args...
+${cli} register --pid PID | --remote-id ID [--owner THREAD]
+${cli} progress ID --percent N [--eta ISO] [--output PATH] | finish ID --code N
+${cli} configure ID [options] | settings [--profile NAME] [--slots N] [--browsers N] [--cpu-limit N] [--battery-floor N]
+${cli} graph FILE.json | wait ID
+${cli} remote SSH_HOST | remote --off
 Use relative paths for sync files. A migratable job saves its checkpoint and exits 75 on T3_QUEUE_REQUEST. Use a separate working tree for concurrent writers.`;
 if (!command || ["help", "--help", "-h"].includes(command)) {
   console.log(help);
@@ -30,6 +31,11 @@ try {
     ].includes(command)
   )
     m.id = args.shift();
+  if (command === "remote") {
+    const host = args.shift();
+    if (!host) throw Error("Name the other Mac as you would for ssh");
+    m.host = host === "--off" ? "" : host;
+  }
   if (command === "graph")
     m.jobs = JSON.parse(fs.readFileSync(args.shift(), "utf8"));
   if (["run", "register"].includes(command)) m.cwd = process.cwd();
@@ -72,8 +78,7 @@ try {
       m.settings[key] = key === "profile" ? value : Number(value);
     else throw Error("Unknown " + flag);
   }
-  const file =
-    (process.env.T3CODE_HOME || process.env.HOME + "/.t3") + "/queue/cli.sock";
+  const file = home + "/queue/cli.sock";
   let result;
   do {
     result = await call(file, m, 35000);
@@ -83,6 +88,10 @@ try {
   );
   if (command === "wait" && result.phase !== "done") process.exitCode = 1;
 } catch (e) {
-  console.error(e.message);
+  console.error(
+    ["ENOENT", "ECONNREFUSED"].includes(e.code)
+      ? "The job queue is off. Turn it on in T3 Code under Settings, t3+."
+      : e.message,
+  );
   process.exitCode = 1;
 }

@@ -9,7 +9,7 @@ import {
   registerProcess,
 } from "./processes.mjs";
 import { pack } from "./transfer.mjs";
-
+import { cli, jobPath } from "./home.mjs";
 import { dispatch, latest } from "./t3.mjs";
 
 export function publicJob(j) {
@@ -194,10 +194,7 @@ export async function processAction(dir, j, op, peer, table) {
           HOME: process.env.HOME,
           USER: process.env.USER,
           LANG: "en_US.UTF-8",
-          PATH:
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" +
-            process.env.HOME +
-            "/.local/bin",
+          PATH: jobPath,
           T3_QUEUE_ID: j.id,
           T3_QUEUE_REQUEST: requestPath(dir, j),
           T3_QUEUE_CHECKPOINT: j.checkpoint || "",
@@ -332,7 +329,9 @@ export async function deliver(db, j, save, send = dispatch) {
     j.phase +
     ". Exit code " +
     (j.exitCode ?? "unknown") +
-    ". Use t3q status " +
+    ". Use " +
+    cli +
+    " status " +
     j.id +
     " to inspect results before continuing.";
   const accepted = await send(

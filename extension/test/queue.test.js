@@ -14,6 +14,7 @@ import { cancelProcess, inspectProcess, processPaths, startProcess, writeAtomic,
 import { interrupt, track } from "../../inject/queue/queue.mjs";
 import { Database } from "../../inject/queue/t3.mjs";
 import { pack, unpack } from "../../inject/queue/transfer.mjs";
+import { until, world } from "./folder-world.mjs";
 
 const bridge = createRequire(import.meta.url)("../../inject/queue/bridge.cjs");
 const source = (file) => new URL(`../../inject/queue/${file}`, import.meta.url);
@@ -170,11 +171,31 @@ test("queue: a transfer keeps to plain workspace files and refuses changed conte
   assert.deepEqual(pack(unpack(dir, j, files), ["input"]), files);
 });
 
-test("queue: off unless config.json asks for it, and a page cannot run commands", (t) => {
-  const home = folder(t);
-  assert.equal(bridge.panel(home), "");
-  assert.equal(bridge.attach(home, () => []), null);
+test("queue: a page cannot run commands", () => {
   for (const type of ["run", "register", "graph", "power", "sleep"]) assert.equal(bridge.allowed({ type, id: "x", argv: ["true"] }), false, type);
+});
+
+test("queue: switched on in Settings it starts and shows itself, and off it goes, with the rest of config.json kept", { skip: process.platform !== "darwin" }, async (t) => {
+  const w = await world(t, { real: true });
+  const power = w.file("dist/queue-power");
+  writeFileSync(power, `#!/bin/sh\necho '{"type":"power","ac":true}'\nexec cat\n`, { mode: 0o755 });
+  const kept = w.json("config.json");
+  await w.startService();
+  await w.control("rebuild", { bundle: w.bundle });
+  const { page } = w.t3().open();
+  assert.ok(await until(() => page.__t3plusApp));
+  page.HTMLDialogElement.prototype.close = () => {};
+  const toggle = page.__t3plusApp.panel.element.querySelector('[aria-label="Job queue"]');
+  const shown = () => Boolean(page.document.querySelector("#t3-job-queue"));
+  const settled = (on) => until(() => page.__t3plusBoot.jobQueue.on === on && !page.__t3plusBoot.jobQueue.switching && shown() === on);
+  assert.ok(await settled(false));
+  toggle.click();
+  assert.ok(await settled(true));
+  assert.deepEqual(w.json("config.json"), { ...kept, jobQueue: true });
+  assert.ok(await until(() => existsSync(join(w.t3Home, "queue/cli.sock"))));
+  page.__t3plusApp.actions.setJobQueue(false);
+  assert.ok(await settled(false));
+  assert.deepEqual(w.json("config.json"), kept);
 });
 
 test("queue: the scheduler adopts a thread's next run, across a restart", { timeout: 40_000 }, async (t) => {

@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-export const home = process.env.T3CODE_HOME || process.env.HOME + "/.t3";
+import { home } from "./home.mjs";
+export { home };
 const read = (name) =>
   JSON.parse(readFileSync(home + "/userdata/" + name, "utf8"));
 let token,
@@ -39,11 +40,13 @@ export async function locate() {
 export async function dispatch(payload, allowed = () => true) {
   if (Date.now() > expires) {
     const result = await promisify(execFile)(
-      home + "/bin/t3",
+      process.env.T3_CLI || home + "/bin/t3",
       [
         "auth",
         "session",
         "issue",
+        "--base-dir",
+        home,
         "--scope",
         "orchestration:read",
         "--scope",

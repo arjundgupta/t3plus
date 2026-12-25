@@ -1,4 +1,3 @@
-import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { serve } from "./rpc.mjs";
 import {
@@ -23,7 +22,7 @@ import {
   publicJob,
 } from "./jobs.mjs";
 import { activity, measure, summary } from "./telemetry.mjs";
-import { connectPeer, descriptor } from "./remote.mjs";
+import { connectPeer, descriptor, pair } from "./remote.mjs";
 import { processTable } from "./processes.mjs";
 import { home, database, dataVersion, dispatch, latest, locate, online, snapshot, thread } from "./t3.mjs";
 import { add, track, launch, interrupt } from "./queue.mjs";
@@ -39,6 +38,7 @@ import { createInterface } from "node:readline";
 process.umask(0o077);
 const pollMs = 3000;
 const metricsSaveMs = 30000;
+const warningMs = 10000;
 const volatileKeys = new Set(["metrics", "activity", "cpu", "rssMB", "lastActivityAt", "logBytes", "score"]);
 const dir = home + "/queue",
   file = dir + "/jobs.json";
@@ -76,12 +76,22 @@ let ac = null,
   asleep = !!state.sleepAt,
   db,
   warning = "",
+  warningTimer,
   generation = 0,
   previous = "";
 function emit(data) {
   const line = JSON.stringify(data);
   if (previous !== line) process.stdout.write(line + "\n");
   previous = line;
+}
+function warn(text) {
+  warning = text.slice(0, 180);
+  clearTimeout(warningTimer);
+  warningTimer = setTimeout(() => {
+    warning = "";
+    wakeUp();
+  }, warningMs);
+  emit({ warning });
 }
 function wake() {
   for (const j of state.jobs)
@@ -227,7 +237,7 @@ async function command(m) {
       if (!m.text.trim()) return;
       if (m.options?.migration)
         throw Error(
-          "T3 threads stay on their original host. Use t3q run for checkpoint migration.",
+          "T3 threads stay on their original host. Only command-line jobs can move.",
         );
       const opts = options(state, { phase: "ready" }, m.options);
       add(state, {
@@ -338,10 +348,11 @@ async function command(m) {
   save();
   return j ? publicJob(j) : undefined;
 }
+const environmentId = () => readFileSync(home + "/userdata/environment-id", "utf8").trim();
 function remoteView() {
   if (!peer.config) return null;
   const { projects, ...health } = peer.health;
-  return { ...health, name: peer.config.name, env: peer.config.id };
+  return { ...health, name: peer.config.name, host: peer.config.host, env: peer.config.id };
 }
 async function observe(j, live, table) {
   const remote = j.assignedHost === "remote";
@@ -377,7 +388,7 @@ async function observe(j, live, table) {
     j.reason = "Waiting for approval in T3";
   if (j.phase === "stopping" && Date.now() - j.stopAt > 30000) {
     j.phase = "running";
-    warning = "Still running in T3. Retrying pause.";
+    warn("Still running in T3. Retrying pause.");
   }
   if (!remote && (j.phase === "armed" || (j.phase === "ready" && j.run))) {
     const found = db
@@ -593,14 +604,14 @@ async function tick() {
     } catch (e) {
       j.reason = e.message.slice(0, 180);
       if (j.assignedHost === "remote") j.disconnected = true;
-      else warning = j.reason;
+      else warn(j.reason);
     }
   }
   const work = plan(state, ac, { ...resources, connected }, peer.health);
   if (work && work.action === "start" && threadJob(work.job) && !connected)
     work.job.reason = "Waiting for T3";
   saveIfNeeded();
-  const env = readFileSync(home + "/userdata/environment-id", "utf8").trim();
+  const env = environmentId();
   emit({
     ...state,
     jobs: state.jobs.map(publicJob),
@@ -636,8 +647,7 @@ function schedule() {
       await tick();
     } catch (e) {
       stale = true;
-      warning = e.message.slice(0, 180);
-      emit({ warning });
+      warn(e.message);
       db?.close();
       db = null;
     } finally {
@@ -645,15 +655,25 @@ function schedule() {
     }
   });
 }
+async function run(m) {
+  if (m.type !== "remote") return serialize(() => command(m));
+  const found = m.host ? await pair(m.host, environmentId()) : null;
+  return serialize(() => {
+    if (state.jobs.some((j) => j.assignedHost === "remote" && (active(j) || j.phase === "suspended")))
+      throw Error("Wait for the jobs on the other Mac to finish first");
+    peer.use(found);
+    return remoteView();
+  });
+}
 function receive(line) {
   try {
     const m = JSON.parse(line);
     if (["sleep", "pause", "power", "wake"].includes(m.type)) generation++;
-    serialize(() => command(m))
-      .catch((e) => emit({ warning: e.message }))
+    run(m)
+      .catch((e) => warn(e.message))
       .finally(wakeUp);
   } catch (e) {
-    emit({ warning: e.message });
+    warn(e.message);
   }
 }
 if (desktop || process.argv.includes("--api")) {
@@ -692,10 +712,11 @@ if (desktop || process.argv.includes("--api")) {
         "progress",
         "finish",
         "migrate",
+        "remote",
       ].includes(m.type)
     )
       throw Error("Unknown CLI command");
-    const result = await serialize(() => command(m));
+    const result = await run(m);
     if (!["jobs", "status", "stats", "logs"].includes(m.type)) wakeUp();
     return result;
   });
@@ -712,11 +733,11 @@ createInterface({ input: process.stdin })
   .on("line", receive)
   .on("close", () => process.exit());
 if (desktop) {
-  const power = spawn(fileURLToPath(new URL("../../dist/queue-power", import.meta.url)), [], {
+  const power = spawn(process.env.T3_QUEUE_POWER, [], {
     stdio: ["pipe", "pipe", "inherit"],
   });
   createInterface({ input: power.stdout }).on("line", receive);
-  power.on("error", () => emit({ warning: "Power monitor missing. Run t3+'s build.sh with Xcode's command line tools." }));
+  power.on("error", () => process.exit(1));
   power.on("exit", () => process.exit(1));
 }
 function fingerprint() {

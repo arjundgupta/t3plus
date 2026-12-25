@@ -1,0 +1,7 @@
+#!/bin/sh
+script=client
+if [ "$1" = "--worker" ]; then
+  script=peer
+  shift
+fi
+T3PLUS_SCRIPT="inject/queue/$script.mjs" exec /bin/sh "$HOME/.t3plus/service.sh" "$@"

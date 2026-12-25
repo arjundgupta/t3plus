@@ -342,6 +342,7 @@ export function createT3Plus(deps) {
       botMarker: DEFAULT_BOT_MARKER,
       // A newer t3+ release, while its card is not hidden.
       update: deps.updates?.pending ?? null,
+      jobQueue: win.__t3plusBoot?.jobQueue ?? null,
       // The sample's light version (the Image row's thumbnail on a light page); none for an upload.
       imageLightUrl: sampleLightUrl(),
       // Profiles (their icons and colors), when they are on, and each one's glow color
@@ -1934,6 +1935,7 @@ export function createT3Plus(deps) {
     setGlassStrength: (strength) => persist(glass({ strength })),
     setSidebarFeature: (name, on) => persist((s) => ({ ...s, sidebar: { ...s.sidebar, [name]: on } })),
     setHomeWidgets: (on) => persist((s) => ({ ...s, home: { ...s.home, widgets: on } })),
+    setJobQueue: (on) => tellLoader("jobQueueSwitch", { on }),
     setDemo: (on) => persist((s) => ({ ...s, demo: { ...s.demo, enabled: on } })),
     // Profiles only turns profiles on (they are what it keeps).
     setProfilesOnly: (on) => persist((s) => ({ ...s, general: { ...s.general, profilesOnly: on }, sidebar: on ? { ...s.sidebar, profiles: true } : s.sidebar })),
@@ -2088,7 +2090,7 @@ export function createT3Plus(deps) {
   // t3+'s Settings section, built the first time it is wanted (Settings opened, or asked
   // for through app.panel): most windows never open it, and it is hundreds of elements.
   let builtPanel = null;
-  const getPanel = () => (builtPanel ??= createAppearancePanel(doc, actions, { desktop: Boolean(deps.desktop), version: deps.version ?? null }));
+  const getPanel = () => (builtPanel ??= createAppearancePanel(doc, actions, { desktop: Boolean(deps.desktop), version: deps.version ?? null, jobQueue: Boolean(win.__t3plusBoot?.jobQueue) }));
   const home = createHomeView(doc);
   const detailsPool = createHomeView(doc, { variant: "pool" });
   const usageDither = createUsageDither(doc);
@@ -2278,6 +2280,9 @@ export function createT3Plus(deps) {
     /** The loader's answer to a search of T3's Settled shelf. */
     settledResults(message) {
       if (!stopped) settledSearch.receive(message);
+    },
+    jobQueueChanged() {
+      if (!stopped) panelChanged();
     },
     /** The desktop loader's latest t3+ release (after its daily check). */
     updateInfo(info) {

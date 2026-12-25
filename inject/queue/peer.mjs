@@ -9,11 +9,19 @@ import { database, home, snapshot, dispatch, latest } from "./t3.mjs";
 import { launch, interrupt } from "./queue.mjs";
 import { activity } from "./telemetry.mjs";
 import { unpack } from "./transfer.mjs";
+import { jobPath } from "./home.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 const dir = home + "/queue-peer";
+const socket = dir + "/worker.sock";
 const env = fs.readFileSync(home + "/userdata/environment-id", "utf8").trim();
+if (process.argv.includes("--describe")) {
+  const name = execFileSync("/usr/sbin/scutil", ["--get", "ComputerName"], { encoding: "utf8" }).trim();
+  console.log(JSON.stringify({ id: env, name, socket }));
+  process.exit();
+}
+if (process.argv.includes("--attached")) process.stdin.resume().on("close", () => process.exit());
 const db = database();
 const resources = {
   ac: true,
@@ -106,7 +114,7 @@ async function handle({ op, j, files, env: expected }) {
       ...j,
       cwd,
       env: {
-        PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        PATH: jobPath,
         HOME: process.env.HOME,
         T3_QUEUE_ID: j.id,
         T3_QUEUE_CHECKPOINT: j.checkpoint || "",
@@ -161,7 +169,7 @@ async function handle({ op, j, files, env: expected }) {
 }
 fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 let tail = Promise.resolve();
-serve(dir + "/worker.sock", (m) => {
+serve(socket, (m) => {
   const result = tail.then(() => handle(m));
   tail = result.catch(() => {});
   return result;

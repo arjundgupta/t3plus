@@ -2,13 +2,14 @@
 # Runs inject/service.mjs with a Node that has node:sqlite without a flag (22.13+; t3+'s feeds
 # read T3's database with it): an installed Node if there is one, else T3 Code's own runtime
 # (its app can run as Node).
+script="$HOME/.t3plus/${T3PLUS_SCRIPT:-inject/service.mjs}"
 ok='require("node:sqlite"); console.log("ok")'
 # A Node, then this script's own arguments: run if that Node will do.
 try_node() {
   n=$1
   shift
   if [ -x "$n" ] && [ "$("$n" -e "$ok" 2>/dev/null)" = "ok" ]; then
-    exec "$n" "$HOME/.t3plus/inject/service.mjs" "$@"
+    exec "$n" "$script" "$@"
   fi
 }
 for n in "$HOME/.local/share/fnm/aliases/default/bin/node" /opt/homebrew/bin/node /usr/local/bin/node; do
@@ -19,7 +20,7 @@ try_node "$(/bin/zsh -lc 'command -v node' 2>/dev/null)" "$@"
 for app in "/Applications/T3 Code (Nightly).app" "/Applications/T3 Code (Beta).app" "/Applications/T3 Code.app" "$HOME/Applications/T3 Code (Nightly).app" "$HOME/Applications/T3 Code (Beta).app" "$HOME/Applications/T3 Code.app"; do
   bin="$app/Contents/MacOS/$(basename "$app" .app)"
   if [ -x "$bin" ] && [ "$(ELECTRON_RUN_AS_NODE=1 "$bin" -e "$ok" 2>/dev/null)" = "ok" ]; then
-    ELECTRON_RUN_AS_NODE=1 exec "$bin" "$HOME/.t3plus/inject/service.mjs" "$@"
+    ELECTRON_RUN_AS_NODE=1 exec "$bin" "$script" "$@"
   fi
 done
 # Said once: launchd starts this again only after a failure, and this is not one it can fix.
