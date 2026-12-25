@@ -1,0 +1,168 @@
+import { serve } from "./rpc.mjs";
+import {
+  startProcess,
+  inspectProcess,
+  cancelProcess,
+  pauseProcess,
+} from "./processes.mjs";
+import { database, home, snapshot, dispatch, latest } from "./t3.mjs";
+import { launch, interrupt } from "./queue.mjs";
+import { activity } from "./telemetry.mjs";
+import { unpack } from "./transfer.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+const dir = home + "/queue-peer";
+const env = fs.readFileSync(home + "/userdata/environment-id", "utf8").trim();
+const db = database();
+const resources = {
+  ac: true,
+  arch: process.arch,
+  env,
+  online: true,
+  cores: os.cpus().length,
+};
+let previous = os.cpus();
+function sample() {
+  const now = os.cpus();
+  const idle = now.reduce(
+    (n, c, i) => n + c.times.idle - (previous[i]?.times.idle || 0),
+    0,
+  );
+  const diff = now.reduce(
+    (n, c, i) =>
+      n +
+      Object.keys(c.times).reduce(
+        (d, k) => d + c.times[k] - (previous[i]?.times[k] || 0),
+        0,
+      ),
+    0,
+  );
+  if (diff > 0) resources.cpu = Math.round(100 * (1 - idle / diff));
+  previous = now;
+  resources.freeMB = Math.round(os.freemem() / 1048576);
+}
+function pressure() {
+  try {
+    const level = Number(
+      execFileSync(
+        "/usr/sbin/sysctl",
+        ["-n", "kern.memorystatus_vm_pressure_level"],
+        {
+          encoding: "utf8",
+          timeout: 1500,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      ),
+    );
+    resources.memory =
+      level >= 4 ? "critical" : level === 2 ? "warning" : "normal";
+  } catch {
+    resources.memory = "unknown";
+  }
+}
+function revision(cwd) {
+  try {
+    return execFileSync("/usr/bin/git", ["-C", cwd, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+const projects = () =>
+  db
+    .query(
+      "select project_id id,workspace_root root from projection_projects where deleted_at is null and archived_at is null",
+    )
+    .all();
+function workspace(j) {
+  const root = process.env.HOME + "/" + j.relative;
+  if (!j.relative || j.relative.includes("..") || !fs.existsSync(root))
+    throw Error("No matching workspace");
+  if (!j.rev || revision(root) !== j.rev)
+    throw Error("Workspace revision differs");
+  return root;
+}
+async function handle({ op, j, files, env: expected }) {
+  if (expected !== env) throw Error("Remote environment mismatch");
+  if (op === "health") {
+    sample();
+    pressure();
+    return {
+      ...resources,
+      projects: projects()
+        .filter((p) => p.root.startsWith(process.env.HOME + "/"))
+        .map((p) => p.root.slice(process.env.HOME.length + 1)),
+    };
+  }
+  if (op === "probe") return { compatible: !!workspace(j) };
+  if (op === "prepare") return { cwd: unpack(dir, j, files) };
+  if (op === "start") {
+    const cwd = files ? unpack(dir, j, files) : workspace(j);
+    return startProcess(dir, {
+      ...j,
+      cwd,
+      env: {
+        PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        HOME: process.env.HOME,
+        T3_QUEUE_ID: j.id,
+        T3_QUEUE_CHECKPOINT: j.checkpoint || "",
+      },
+    });
+  }
+  if (op === "inspect") return inspectProcess(dir, j);
+  if (op === "cancel") return cancelProcess(dir, j);
+  if (op === "pause" || op === "resume")
+    return pauseProcess(dir, j, op === "pause");
+  if (op === "log") {
+    const p = await inspectProcess(dir, j);
+    return fs.readFileSync(p.log, "utf8").slice(-64000);
+  }
+  if (op === "thread") {
+    const root = workspace(j);
+    const project = projects().find((p) => p.root === root);
+    if (!project) throw Error("Project not open on the remote Mac");
+    const model = snapshot(db).projects.find((p) => p.id === project.id)?.model;
+    if (!model) throw Error("No default model on the remote Mac");
+    const [create, send] = launch({ ...j, project: project.id }, model);
+    if (
+      !db
+        .query(
+          "select 1 from orchestration_v2_projection_threads where thread_id=?",
+        )
+        .get(j.thread)
+    )
+      await dispatch(create);
+    const current = latest(db, j.thread);
+    if (current?.mid !== j.mid) {
+      if (current?.id !== j.run || current?.asking)
+        throw Error("Thread changed on the remote Mac");
+      await dispatch(send);
+    }
+  }
+  if (
+    op === "stop" &&
+    latest(db, j.thread)?.id === j.run &&
+    !latest(db, j.thread)?.asking
+  )
+    await dispatch(interrupt(j));
+  if (["thread", "read", "stop"].includes(op)) {
+    const r = latest(db, j.thread);
+    return {
+      r,
+      rows: snapshot(db).live.filter((t) => t.thread === j.thread),
+      activity: activity(db, { ...j, run: r?.id }),
+    };
+  }
+  throw Error("Unknown worker command");
+}
+fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+let tail = Promise.resolve();
+serve(dir + "/worker.sock", (m) => {
+  const result = tail.then(() => handle(m));
+  tail = result.catch(() => {});
+  return result;
+});

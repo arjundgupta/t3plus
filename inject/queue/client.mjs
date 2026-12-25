@@ -1,0 +1,88 @@
+#!/usr/bin/env node
+import { call } from "./rpc.mjs";
+import fs from "node:fs";
+import path from "node:path";
+const [command, ...args] = process.argv.slice(2);
+const help = `t3q status [ID] | jobs | stats | logs ID | cancel ID | retry ID | migrate ID
+t3q run [--title NAME] [--cwd DIR] [--owner THREAD] [--ac] [--host local|remote|auto] [--after ID,ID] [--workload auto|interactive|browser|build|ml|render|monitor|apple] [--priority 0..10] [--deadline ISO] [--minutes N] [--exclusive] [--read-only] [--sync FILE,FILE] [--checkpoint FILE --migration] [--key KEY] -- executable args...
+t3q register --pid PID | --remote-id ID [--owner THREAD]
+t3q progress ID --percent N [--eta ISO] [--output PATH] | finish ID --code N
+t3q configure ID [options] | settings [--profile NAME] [--slots N] [--browsers N] [--cpu-limit N] [--battery-floor N]
+t3q graph FILE.json | wait ID
+Use relative paths for sync files. A migratable job saves its checkpoint and exits 75 on T3_QUEUE_REQUEST. Use a separate working tree for concurrent writers.`;
+if (!command || ["help", "--help", "-h"].includes(command)) {
+  console.log(help);
+  process.exit();
+}
+try {
+  const m = { type: command, options: {}, settings: {} };
+  if (
+    [
+      "logs",
+      "status",
+      "cancel",
+      "retry",
+      "configure",
+      "progress",
+      "finish",
+      "migrate",
+      "wait",
+    ].includes(command)
+  )
+    m.id = args.shift();
+  if (command === "graph")
+    m.jobs = JSON.parse(fs.readFileSync(args.shift(), "utf8"));
+  if (["run", "register"].includes(command)) m.cwd = process.cwd();
+  while (args.length) {
+    const flag = args.shift();
+    if (flag === "--") {
+      m.argv = args.splice(0);
+      break;
+    }
+    const key = flag.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    if (!flag.startsWith("--")) throw Error("Expected --option");
+    if (["ac", "readOnly"].includes(key)) {
+      m[key] = true;
+      continue;
+    }
+    if (["exclusive", "migration"].includes(key)) {
+      m.options[key] = true;
+      continue;
+    }
+    const value = args.shift();
+    if (value == null) throw Error("Missing " + flag);
+    if (["host", "workload"].includes(key)) m.options[key] = value;
+    else if (key === "priority") m.options.priority = Number(value);
+    else if (key === "minutes") m.options.estimateMs = Number(value) * 60000;
+    else if (key === "deadline") m.options.deadline = Date.parse(value);
+    else if (key === "after") m.options.dependsOn = value.split(",");
+    else if (key === "sync") m.sync = value.split(",");
+    else if (key === "cwd") m.cwd = path.resolve(value);
+    else if (["pid", "percent", "code"].includes(key)) m[key] = Number(value);
+    else if (key === "eta") m.eta = Date.parse(value);
+    else if (
+      ["title", "owner", "checkpoint", "key", "remoteId", "output"].includes(
+        key,
+      )
+    )
+      m[key] = value;
+    else if (
+      ["slots", "browsers", "cpuLimit", "batteryFloor", "profile"].includes(key)
+    )
+      m.settings[key] = key === "profile" ? value : Number(value);
+    else throw Error("Unknown " + flag);
+  }
+  const file =
+    (process.env.T3CODE_HOME || process.env.HOME + "/.t3") + "/queue/cli.sock";
+  let result;
+  do {
+    result = await call(file, m, 35000);
+  } while (command === "wait" && result.pending);
+  console.log(
+    typeof result === "string" ? result : JSON.stringify(result, null, 2),
+  );
+  if (command === "wait" && result.phase !== "done") process.exitCode = 1;
+} catch (e) {
+  console.error(e.message);
+  process.exitCode = 1;
+}

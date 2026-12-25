@@ -13,11 +13,13 @@
 // and may return a promise. CommonJS: main-loader takes it with T3's own `require`.
 const fs = require("fs");
 const path = require("path");
+const queue = require("./queue/bridge.cjs");
 
 /** What goes into the page, all of it or nothing: the stand-in for the extension APIs and t3+'s build. */
 function readBundle(home) {
   const read = (f) => { try { return fs.readFileSync(path.join(home, f), "utf8"); } catch { return null; } };
   const files = { stub: read("inject/page-stub.js"), js: read("dist/content.js"), css: read("dist/content.css") };
+  if (files.js) files.js += queue.panel(home);
   return files.stub && files.js && files.css ? files : null;
 }
 
@@ -34,6 +36,8 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
   const read = (f) => { try { return fs.readFileSync(path.join(home, f), "utf8"); } catch { return null; } };
   const mtime = (f) => { try { return fs.statSync(path.join(home, f)).mtimeMs; } catch { return 0; } };
   const undo = [];
+  const jobQueue = queue.attach(home, pages);
+  if (jobQueue) undo.push(jobQueue.dispose);
   let disposed = false;
   let VERSION = "0.0.0";
   try { VERSION = JSON.parse(read("extension/package.json") || "{}").version || VERSION; } catch {}
@@ -148,7 +152,8 @@ function createHub({ home, log, pages, inUse, t3Version, createFeeds }) {
     let note;
     try { note = JSON.parse(text.slice(8)); } catch { return; }
     if (!note || typeof note !== "object") return;
-    if (note.what === "ask") onAsk(page, note.kind, note.hidden === true);
+    if (note.what === "jobQueue") jobQueue?.receive(page, note.command);
+    else if (note.what === "ask") onAsk(page, note.kind, note.hidden === true);
     else if (note.what === "bots") onBotKeys(page, note.keys, note.refresh === true);
     else if (note.what === "health") onHealth(note.problems);
     else if (note.what === "projectColor") onProjectColor(note.key, note.color);

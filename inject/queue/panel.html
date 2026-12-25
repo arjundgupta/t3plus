@@ -1,0 +1,439 @@
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  dialog {
+    width: min(780px, 94vw);
+    max-width: none;
+    height: min(620px, 88vh);
+    max-height: none;
+    margin: auto;
+    padding: 0;
+    background: var(--card);
+    color: var(--foreground);
+    border: 1px solid var(--border);
+    box-shadow: 0 14px 56px #0002;
+    border-radius: 16px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    font: 13px/1.45 system-ui;
+    user-select: none;
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog > :not(#list) {
+    flex-shrink: 0;
+    min-width: 0;
+  }
+  dialog::backdrop {
+    background: rgb(15 15 20 / 0.25);
+  }
+  header,
+  footer,
+  nav,
+  .card,
+  .tools,
+  label,
+  .flex,
+  .actions,
+  button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  header,
+  footer,
+  .tools {
+    padding: 12px 18px;
+  }
+  header {
+    gap: 10px;
+    padding-bottom: 8px;
+  }
+  strong {
+    font-weight: 600;
+    font-size: 15px;
+  }
+  .spacer {
+    flex: 1;
+  }
+  button,
+  select,
+  textarea,
+  input {
+    color: inherit;
+    font: inherit;
+    background: none;
+    border: 1px solid var(--border);
+    padding: 5px 9px;
+    border-radius: 7px;
+    outline-color: var(--ring);
+  }
+  button,
+  select {
+    cursor: pointer;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  button:hover,
+  select:hover,
+  .card:hover {
+    background: var(--accent);
+  }
+  button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  button.plain,
+  nav button {
+    border: 0;
+    color: var(--muted-foreground);
+  }
+  button.primary {
+    color: var(--primary-foreground);
+    background: var(--primary);
+    border-color: transparent;
+  }
+  button.primary:hover {
+    opacity: 0.88;
+  }
+  nav {
+    padding: 0 16px;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  nav button.selected {
+    color: var(--foreground);
+    background: var(--accent);
+  }
+  #power,
+  small,
+  footer,
+  .status,
+  .empty,
+  #model {
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  #power {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .tools {
+    border-bottom: 1px solid var(--border);
+  }
+  #filter {
+    width: 100%;
+    font-size: 13px;
+    height: 32px;
+    background: var(--background);
+  }
+  #list {
+    flex: 1;
+    overflow: auto;
+    min-height: 80px;
+    padding: 4px 8px;
+  }
+  .card {
+    padding: 9px 10px;
+    gap: 12px;
+    border-radius: 8px;
+    min-height: 55px;
+  }
+  .meta {
+    min-width: 0;
+    flex: 1;
+  }
+  .title,
+  small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .title {
+    font-weight: 500;
+  }
+  button.title {
+    text-align: left;
+    padding: 0;
+    max-width: 100%;
+    border: 0;
+  }
+  button.title:hover {
+    text-decoration: underline;
+  }
+  .status {
+    white-space: nowrap;
+  }
+  .busy,
+  .managed {
+    color: var(--primary);
+  }
+  .actions button {
+    font-size: 12px;
+  }
+  footer {
+    border-top: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  footer select {
+    color: var(--foreground);
+    padding: 3px 6px;
+  }
+  #warning:not(:empty) {
+    padding: 8px 18px;
+    color: var(--destructive);
+    overflow-wrap: anywhere;
+  }
+  #compose {
+    max-height: 58%;
+    overflow: auto;
+    flex-shrink: 0;
+    padding: 16px 18px;
+    display: grid;
+    gap: 10px;
+    background: var(--background);
+    border-bottom: 1px solid var(--border);
+  }
+  textarea {
+    resize: vertical;
+    min-height: 76px;
+  }
+  #project,
+  textarea {
+    width: 100%;
+    background: var(--card);
+  }
+  .empty {
+    padding: 40px;
+    text-align: center;
+  }
+  #resources {
+    padding: 0 18px 8px;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #resources:empty {
+    display: none;
+  }
+  #policy {
+    padding: 12px 18px;
+    background: var(--background);
+    border-bottom: 1px solid var(--border);
+  }
+  .fields,
+  #policy {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 8px 10px;
+  }
+  #policy {
+    max-height: 42%;
+    overflow: auto;
+  }
+  #totals, small.reason {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .fields label,
+  #policy label {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  .fields label.check,
+  #policy label.check,
+  .deps label.check {
+    flex-direction: row;
+    align-items: center;
+    color: var(--foreground);
+  }
+  .fields input:not([type="checkbox"]),
+  .fields select,
+  #policy input:not([type="checkbox"]),
+  #policy select {
+    width: 100%;
+    min-width: 0;
+    color: var(--foreground);
+    background: var(--card);
+    padding: 4px 7px;
+  }
+  .deps, .details, #compose > *, .fields label {
+    min-width: 0;
+  }
+  .actions, #compose .flex {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .deps {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px 8px;
+    margin: 8px 0 0;
+    display: grid;
+    gap: 4px;
+    max-height: 120px;
+    overflow: auto;
+  }
+  .deps legend {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    padding: 0 4px;
+  }
+  .deps label {
+    font-size: 12px;
+    min-width: 0;
+  }
+  .deps label span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .card {
+    flex-wrap: wrap;
+  }
+  .details {
+    flex-basis: 100%;
+    margin: 2px 0 4px 28px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--background);
+    cursor: default;
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 3px 14px;
+    margin: 0 0 10px;
+    font-size: 12px;
+  }
+  .facts dt {
+    color: var(--muted-foreground);
+  }
+  .facts dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+  }
+  .facts dd.path {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    user-select: text;
+  }
+  small.reason {
+    font-style: italic;
+  }
+  progress {
+    display: block;
+    width: 100%;
+    max-width: 260px;
+    height: 4px;
+    margin-top: 4px;
+    accent-color: var(--primary);
+  }
+  .bad {
+    color: var(--destructive);
+  }
+  [hidden] {
+    display: none !important;
+  }
+  svg {
+    flex-shrink: 0;
+  }
+  @media (max-width: 630px) {
+    .card {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .meta {
+      min-width: 50%;
+    }
+    .actions {
+      width: 100%;
+    }
+    header {
+      flex-wrap: wrap;
+    }
+    .details {
+      margin-left: 0;
+    }
+    #connection {
+      flex-basis: 100%;
+    }
+  }
+</style>
+<dialog aria-label="Job queue">
+  <header>
+    <strong>Job queue</strong>
+    <div class="spacer"></div>
+    <span id="power">Connecting…</span
+    ><button id="policyToggle" aria-expanded="false" aria-controls="policy">
+      Policy</button
+    ><button id="new" aria-expanded="false" aria-controls="compose">+ New job</button
+    ><button class="plain" id="close" aria-label="Close job queue">✕</button>
+  </header>
+  <div id="resources" aria-live="polite"></div>
+  <section hidden id="policy" aria-label="Scheduling policy">
+    <label><span>Profile</span><select id="profile"></select></label>
+    <label
+      ><span>Compute slots</span><input id="slots" type="number" min="1" max="16"
+    /></label>
+    <label
+      ><span>Browser slots</span
+      ><input id="browsers" type="number" min="1" max="8"
+    /></label>
+    <label
+      ><span>CPU limit %</span
+      ><input id="cpuLimit" type="number" min="10" max="100" step="5"
+    /></label>
+    <label
+      ><span>Battery floor %</span
+      ><input id="batteryFloor" type="number" min="0" max="100" step="5"
+    /></label>
+    <label class="check"><input id="adaptive" type="checkbox" />Adaptive</label>
+  <small id="totals" style="grid-column:1/-1"></small></section>
+  <section hidden id="compose">
+    <select id="project" aria-label="Project"></select>
+    <textarea
+      id="prompt"
+      placeholder="What should the agent do?"
+      aria-label="Job prompt"
+    ></textarea>
+    <small id="model"></small>
+    <div id="composeOptions"></div>
+    <small>Long-running processes are added from the CLI.</small>
+    <div class="flex">
+      <label><input id="ac" type="checkbox" checked />Plugged in only</label>
+      <div class="spacer"></div>
+      <button id="submit" class="primary" disabled>Add to queue</button>
+    </div>
+  </section>
+  <nav id="tabs"></nav>
+  <div class="tools">
+    <input
+      type="search"
+      placeholder="Search threads, projects or machines"
+      aria-label="Search threads"
+      id="filter"
+    />
+  </div>
+  <div id="warning" role="alert"></div>
+  <div id="list"></div>
+  <footer>
+    <span id="connection"></span>
+    <div class="spacer"></div>
+    <label>Max active threads<select id="limit"></select></label
+    ><button id="pause">Pause starts</button>
+  </footer>
+</dialog>
