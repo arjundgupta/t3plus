@@ -21,18 +21,16 @@ Install t3+ for T3 Code on this Mac:
 3. Load it every time T3 Code starts, and start its service:
    mkdir -p ~/Library/LaunchAgents && for job in autostart service; do sed "s#__HOME__#$HOME#g" ~/.t3plus/launchd/com.t3plus.$job.plist > ~/Library/LaunchAgents/com.t3plus.$job.plist && (launchctl bootout gui/$(id -u)/com.t3plus.$job 2>/dev/null; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3plus.$job.plist); done
 4. node ~/.t3plus/t3plus.mjs setup
-   It says what else to do, if anything.
+   Follow any setup prompts.
 ```
 
 Settings are in T3 Code under Settings → t3+.
 
-- **Update:** t3+ tells you when a new version is out. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh && node ~/.t3plus/t3plus.mjs on`. Coming from 0.24 or older on T3 Code 0.1.16-nightly.20261208.5927 or newer? Run steps 3 and 4 of the install again.
+- **Update** · t3+ checks for releases daily. Run `git -C ~/.t3plus pull && sh ~/.t3plus/build.sh && node ~/.t3plus/t3plus.mjs on`. If you're upgrading from 0.24 or older on T3 Code 0.1.16-nightly.20261208.5927 or newer, repeat steps 3 and 4.
 - **Turn off:** `node ~/.t3plus/t3plus.mjs off` (it loads again when T3 Code restarts)
 - **Uninstall:** on T3 Code 0.1.16-nightly.20261208.5927 and newer, first choose View → Restore Bundled Frontend in T3 Code. Then run `node ~/.t3plus/t3plus.mjs off; for job in autostart service; do launchctl bootout gui/$(id -u)/com.t3plus.$job; rm ~/Library/LaunchAgents/com.t3plus.$job.plist; done; rm -rf ~/.t3plus`, and quit and reopen T3 Code.
 
 ### How it loads
-
-It depends on your T3 Code version:
 
 - **0.1.13 and older:** t3+ gets in through T3's debugger, which it opens for a moment at each launch.
 - **0.1.16-nightly.20261208.5927 and newer:** T3 shows t3+'s copy of its own page, chosen in View → Use Custom Frontend… (`setup` does this). A small script in that page connects to t3+'s service, a background process on 127.0.0.1, which loads t3+ into the page. Only T3's page and t3+'s own commands get in: each needs a token kept in `~/.t3plus/state`. When T3 Code updates, t3+ builds its copy again and T3 reloads into it. If the app is replaced while T3 Code is still open, t3+ waits until T3 Code starts again. T3 is never restarted. t3+ keeps one copy, so with two T3 apps open at once (say two channels), it follows the newest one.
@@ -42,17 +40,15 @@ It depends on your T3 Code version:
 
 ## Glow and glass
 
-A dithered glow sits behind a glass composer. It uses your T3 theme color, or any color you pick.
+Use your T3 theme color or pick a custom glow behind the glass composer.
 
 <img src="media/glow-colors.gif" alt="The glow cycling through accent colors" width="100%">
 
-Three pixel looks, plus a smooth one:
+Choose a pixel style, a smooth glow or your own image.
 
 | Bayer | Grain | Spectrum |
 |:---:|:---:|:---:|
 | <img src="media/look-bayer.png" alt="Bayer look"> | <img src="media/look-grain.png" alt="Grain look"> | <img src="media/look-spectrum.png" alt="Spectrum look"> |
-
-Or use your own image:
 
 <img src="media/image-mode.png" alt="Image background behind the new-thread page" width="100%">
 
@@ -95,25 +91,22 @@ The button next to the dots groups threads into Needs you, Working, Done and Idl
 
 - **Complete:** shows threads T3's list hides, like approvals and failed runs.
 - **Status colors:** orange needs you, red failed, yellow working, green done, blue idle. Off by default.
-- **Swipe:** switches profiles here too.
 
 </td>
 </tr>
 </table>
 
-Five styles for bots you haven't customized:
+Choose a default style for bots you haven't customized.
 
 | Classic | Sports | Space | Fruit | Blobs |
 |:---:|:---:|:---:|:---:|:---:|
 | <img src="media/style-classic.png" width="150" alt="Classic bots"> | <img src="media/style-sports.png" width="150" alt="Sports bots"> | <img src="media/style-space.png" width="150" alt="Space bots"> | <img src="media/style-fruit.png" width="150" alt="Fruit bots"> | <img src="media/style-blobs.gif" width="150" alt="Blobs bots, gently animated"> |
 
-Blobs are always moving. They look around, blink and breathe.
-
 ## Usage
 
-Choose individual cards in **Settings → t3+ → Widgets**. Drag a card in the preview or drag its heading on the home page to reorder it. The **Usage widgets** switch hides the whole grid and keeps your choices.
+Choose cards in **Settings → t3+ → Widgets**. Drag a card in the preview or its heading on the home page to reorder it. Turning off **Usage widgets** preserves your choices.
 
-Alongside weekly pools, activity and usage, [five more cards](https://github.com/arjundgupta/t3plus/pull/2) show Claude’s five-hour limit, forecasts at your current pace, chats that need attention, your activity streak and your four busiest projects over seven days. Select a chat to open it or a day to see its usage. Limit cards appear when T3 reports the relevant data.
+Track weekly pools, Claude’s five-hour limit, usage forecasts, chats needing attention, activity streaks and your four busiest projects over the past seven days. Click a chat to open it or a day to see usage. Limit cards appear when T3 reports data.
 
 When accounts reset at different times, the forecast uses each account's pace up to the next reset. It waits for ten minutes of use before estimating a new window. With a usage chart enabled, t3+ also updates the local history after activity in a visible chat.
 
@@ -127,8 +120,6 @@ When accounts reset at different times, the forecast uses each account's pace up
 Thread details show your provider's pool and the estimated cost of the chat. t3+ uses T3's local database and API, Claude and Codex logs on this Mac, and model rates. Estimates can differ from your bill.
 
 **Next update** · Open **Est. spend** to see separate totals for the chat and its subagents, including nested agents and cached input. Click the token count for exact numbers. **Partial** means some usage or pricing is missing.
-
-t3+ checks this repo daily for a new release.
 
 </td>
 </tr>
@@ -183,11 +174,7 @@ Turn on **Job queue** in Settings → t3+ on a Mac using the custom frontend. It
 - Run `~/.t3plus/inject/queue/t3q --help` for command jobs. For example, `t3q run --ac --title Tests -- npm test` queues the tests in the current directory. Adding `--owner "$T3CODE_THREAD_ID"` inside T3 shows progress there and sends the thread a completion message that can start another turn. Job records and logs live under T3's home directory in `queue/`.
 - Work stays local by default. A second Mac is optional and requires t3+ and passwordless SSH. Pair it under Policy. A waiting job assigned to a specific Mac keeps that destination if you change the pairing. To send it elsewhere, choose the new host on the job. Remote jobs can send prompts, arguments and explicitly selected files to that Mac. Use a trusted machine and keep secrets out of jobs.
 
-Thanks to the contributors behind the [queue](https://github.com/arjundgupta/t3plus/pull/7), [progress strip](https://github.com/arjundgupta/t3plus/pull/4) and [sidebar title fix](https://github.com/arjundgupta/t3plus/pull/6).
-
 ## Settings
-
-Everything is in Settings → t3+, with previews.
 
 <img src="media/settings.png" alt="The t3+ section in T3 Code's settings: the Applying bar and the background preview" width="100%">
 
@@ -196,7 +183,6 @@ Everything is in Settings → t3+, with previews.
 - **Bot colors:** a color picked for a bot goes on its project's icon in T3 too.
 - **Settled search:** a search under Settled in the sidebar finds any settled thread, by title, project or what was said.
 - Use **Subagents** for the faces in the sidebar. The next update adds [Subagent view](#subagent-chats) for the strip above the composer.
-- **Changelog:** at the bottom. Click it to see what changed.
 
 <img src="media/settings-features.png" alt="t3+ features in Settings: bot style, status colors with a preview, status badges, subagents" width="100%">
 
