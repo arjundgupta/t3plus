@@ -6,7 +6,7 @@ Pixel-art bots, profiles, a dithered glow and usage widgets for the T3 Code desk
 
 <img src="media/home.gif" alt="t3+ new-thread page: glow behind a glass composer, usage widgets, bots in the sidebar" width="100%">
 
-[Install](#install) · [Glow](#glow-and-glass) · [Sidebar](#sidebar) · [Usage](#usage) · [Progress](#progress) · [Job queue](#job-queue) · [Settings](#settings) · [Walkthrough](#walkthrough)
+[Install](#install) · [Glow](#glow-and-glass) · [Sidebar](#sidebar) · [Usage](#usage) · [Subagents](#subagent-chats) · [Progress](#progress) · [Job queue](#job-queue) · [Settings](#settings) · [Walkthrough](#walkthrough)
 
 </div>
 
@@ -75,7 +75,7 @@ Or use your own image:
 Every thread is a pixel-art bot with a face, a name and its latest message.
 
 - **Moods:** eyes closed when idle, animated while working.
-- **Subagents:** small faces under the bot. Finished ones dim.
+- **Subagents** appear as small faces under the bot while the group is active. Finished ones dim.
 - **Status badges:** a tile on each face. Off by default.
 - **Looks:** pick a shape and color per bot.
 
@@ -124,9 +124,11 @@ When accounts reset at different times, the forecast uses each account's pace up
 <td width="260"><img src="media/details.png" alt="Thread details with the Claude pool and the thread's spend" width="260"></td>
 <td>
 
-Thread details show the provider's pool and what the thread has cost.
+Thread details show your provider's pool and the estimated cost of the chat. t3+ uses T3's local database and API, Claude and Codex logs on this Mac, and model rates. Estimates can differ from your bill.
 
-Usage data comes from T3's database, T3's local API and your Claude and Codex logs on this Mac. t3+ checks this repo daily for a new release.
+**Next update** · Open **Est. spend** to see separate totals for the chat and its subagents, including nested agents and cached input. Click the token count for exact numbers. **Partial** means some usage or pricing is missing.
+
+t3+ checks this repo daily for a new release.
 
 </td>
 </tr>
@@ -134,7 +136,31 @@ Usage data comes from T3's database, T3's local API and your Claude and Codex lo
 
 ## Progress
 
-The strip above the message box automatically shows subagents after 20 seconds. It also shows commands that report progress or run through the queue with this thread as their owner. Completed work turns green and disappears after four seconds. Failures stay until dismissed. Turn the strip off in Settings → t3+ → Progress above the composer.
+Turn on **Settings → t3+ → Progress above the composer** to follow subagents and commands above the message box. In v0.27.0, subagents appear after 20 seconds.
+
+### Subagent chats
+
+**Preview of the next update** · In **Settings → t3+ → Subagent view**, choose how each run starts. You can set a different view for each profile or device.
+
+**Compact** is the default. Each agent gets a name, timer and progress bar.
+
+<img src="media/subagents-compact.png" alt="Compact view with a name, timer and progress bar for each of four subagents" width="100%">
+
+- Hover or focus a name to preview its latest activity. Click to open the linked chat.
+- **⌘-click** or use the split button to open it beside the parent chat. On builds without split support, it opens in the main pane.
+- Use **Parent chat** to return, or the arrows to move between agents.
+
+**List** puts approvals and questions first. Click the chevron or **+N more** in Compact to expand just the current run.
+
+<img src="media/subagents-expanded.png" alt="Activity list with an approval request first, two running subagents and one finished subagent" width="100%">
+
+Finished agents stay available until you dismiss the group or start another run. Some chats are read-only. Agents without a linked thread show status only.
+
+**Off** hides subagents above the message box and keeps command progress visible.
+
+### Command progress
+
+The strip also shows tasks reported with `t3p` and queue commands attached to this chat. Completed commands disappear after four seconds. Failures stay until dismissed.
 
 <img src="media/progress.png" alt="The progress strip above the composer: iOS release dry run, step 4 of 6, Archive" width="100%">
 
@@ -169,6 +195,7 @@ Everything is in Settings → t3+, with previews.
 - **Profiles only:** turns off everything else. Your other choices come back when you turn it off.
 - **Bot colors:** a color picked for a bot goes on its project's icon in T3 too.
 - **Settled search:** a search under Settled in the sidebar finds any settled thread, by title, project or what was said.
+- Use **Subagents** for the faces in the sidebar. The next update adds [Subagent view](#subagent-chats) for the strip above the composer.
 - **Changelog:** at the bottom. Click it to see what changed.
 
 <img src="media/settings-features.png" alt="t3+ features in Settings: bot style, status colors with a preview, status badges, subagents" width="100%">
