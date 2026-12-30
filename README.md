@@ -193,3 +193,5 @@ Turn on **Job queue** in Settings → t3+ on a Mac using the custom frontend. It
 ## License
 
 PolyForm Noncommercial 1.0.0. See [LICENSE](LICENSE).
+
+<sub>Based on the original [t3+](https://github.com/alextyhwang/t3plus) by Alex Wang.</sub>
